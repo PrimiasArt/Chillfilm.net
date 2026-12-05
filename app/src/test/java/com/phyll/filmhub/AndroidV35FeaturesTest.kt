@@ -246,4 +246,89 @@ class AndroidV35FeaturesTest {
             mgr.release()
         }
     }
+
+    @Test
+    fun movieTitleLocalizer_resolvesOriginalTitleFirstAndUiTranslatedSubtitleBelow() {
+        val kkMovie = MovieItem(
+            id = "modern_nu-hoang-nuoc-mat",
+            title = "Nữ Hoàng Nước Mắt (Queen of Tears)",
+            originalTitle = "Queen of Tears",
+            titleVi = "Nữ Hoàng Nước Mắt",
+            titleTh = "ราชินีแห่งน้ำตา",
+            titleKo = "눈물의 여왕"
+        )
+        assertEquals("Queen of Tears", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolvePrimaryOriginalTitle(kkMovie))
+        assertEquals("Nữ Hoàng Nước Mắt" to "", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolveImmediateSubtitle(kkMovie, com.phyll.filmhub.ui.i18n.AppLanguage.VI))
+        assertEquals("ราชินีแห่งน้ำตา" to "", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolveImmediateSubtitle(kkMovie, com.phyll.filmhub.ui.i18n.AppLanguage.TH))
+        assertEquals("눈물의 여왕" to "", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolveImmediateSubtitle(kkMovie, com.phyll.filmhub.ui.i18n.AppLanguage.KO))
+        // English UI on an already-English original title suppresses duplicate identical text
+        assertEquals("" to "", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolveImmediateSubtitle(kkMovie, com.phyll.filmhub.ui.i18n.AppLanguage.EN))
+
+        // Bogus MacCMS pinyin slug is rejected in favor of real title
+        val macMovie = MovieItem(
+            id = "cloud_maccms_1",
+            title = "庆余年第二季",
+            originalTitle = "qingyuniandierji",
+            titleEn = "Joy of Life Season 2",
+            titleVi = "Khánh Dư Niên Phần 2"
+        )
+        assertEquals("庆余年第二季", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolvePrimaryOriginalTitle(macMovie))
+        assertEquals("Joy of Life Season 2" to "", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolveImmediateSubtitle(macMovie, com.phyll.filmhub.ui.i18n.AppLanguage.EN))
+        assertEquals("Khánh Dư Niên Phần 2" to "", com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolveImmediateSubtitle(macMovie, com.phyll.filmhub.ui.i18n.AppLanguage.VI))
+    }
+
+    @Test
+    fun dynamicGeminiModelTieringAndAdtsM4aMuxer_avoidObsoleteHardcodedModelsAndProduceValidM4a() {
+        // 1. Dynamic Economy model resolver prioritizes newest live Lite -> Fast and blocks Heavy Pro/Carbon models
+        val livePool = listOf(
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-pro-preview"
+        )
+        val econChain = com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.buildFastModelChain(
+            preferredModelId = "gemini-4-carbon",
+            economyMode = true,
+            liveModels = livePool
+        )
+        assertEquals("gemini-3.5-flash-lite", econChain.first())
+        assertTrue(econChain.contains("gemini-4-hydrogen"))
+        assertFalse(econChain.contains("gemini-4-carbon"))
+        assertFalse(econChain.contains("gemini-3.1-pro-preview"))
+        // Never injects retired/obsolete hardcoded 2.0/2.5 models
+        assertFalse(econChain.contains("gemini-2.0-flash"))
+        assertFalse(econChain.contains("gemini-2.5-flash"))
+
+        // 2. Gemini 3.5+ / 4.x+ omits deprecated `temperature` while keeping MINIMAL thinking
+        val g35LiteCfg = com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.buildLowLatencyGenerationConfig(
+            modelId = "gemini-3.5-flash-lite",
+            jsonOutput = false
+        )
+        assertFalse(g35LiteCfg.has("temperature"))
+        assertFalse(g35LiteCfg.has("responseMimeType"))
+        assertEquals("MINIMAL", g35LiteCfg.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+
+        // 3. Pure-Kotlin ADTS AAC -> ISO-BMFF M4A muxer produces valid ftyp + moov + mdat container for Groq Whisper
+        // Build 2 valid 7-byte-header ADTS AAC-LC 44.1kHz stereo frames with 16-byte raw AAC payloads (frameLen = 23)
+        val singleFrame = ByteArray(23).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xF1.toByte() // MPEG-4, Layer 0, protection_absent = 1 (7-byte header)
+            this[2] = 0x50.toByte() // profile=1 (AAC-LC), sfIdx=4 (44100Hz), priv=0, ch_hi=0
+            this[3] = 0x80.toByte() // ch_lo=2 (stereo), len_hi=0
+            this[4] = 0x02.toByte() // frameLen = 23 -> (23 shl 5) = 0x02E0 -> byte4 = 0x02, byte5 = 0xE0
+            this[5] = 0xE0.toByte()
+            this[6] = 0xFC.toByte() // 1 block (1024 samples)
+            for (k in 7 until 23) this[k] = (0x20 + k).toByte()
+        }
+        val twoFrames = singleFrame + singleFrame
+        val m4a = com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.wrapAdtsToM4a(twoFrames)
+        assertTrue(m4a != null && m4a.size > 120)
+        val asciiHeader = String(m4a!!.copyOfRange(4, 12), Charsets.US_ASCII)
+        assertEquals("ftypM4A ", asciiHeader)
+        val fullAscii = String(m4a, Charsets.ISO_8859_1)
+        assertTrue(fullAscii.contains("moov"))
+        assertTrue(fullAscii.contains("mp4a"))
+        assertTrue(fullAscii.contains("mdat"))
+    }
 }

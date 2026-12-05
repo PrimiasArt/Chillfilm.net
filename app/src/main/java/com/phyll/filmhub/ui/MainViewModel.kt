@@ -448,20 +448,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun adminSaveServerGeminiKey(apiKey: String) {
-        if (apiKey.trim().length < 15) {
-            showBanner("Paste a valid Gemini API Key")
+        val trimmed = apiKey.trim()
+        if (trimmed.length < 15 && trimmed != "__CLEAR__") {
+            showBanner("Paste a valid Gemini (AIza...) or Groq Whisper (gsk_...) API Key")
             return
         }
         viewModelScope.launch {
             _cloudSyncBusy.value = true
-            CloudSyncClient.adminUpdateConfig(geminiApiKey = apiKey.trim())
-                .onSuccess {
-                    showBanner("🔐 Server Gemini API Key encrypted & updated!")
-                    loadAdminVault()
-                    refreshCloudHealth()
-                    refreshGeminiModelsFromApi(silent = true)
-                }
-                .onFailure { err -> showBanner("Failed: ${err.message.orEmpty()}") }
+            val isGroq = trimmed.startsWith("gsk_")
+            val res = if (isGroq) {
+                CloudSyncClient.adminUpdateConfig(groqApiKey = trimmed)
+            } else {
+                CloudSyncClient.adminUpdateConfig(geminiApiKey = trimmed)
+            }
+            res.onSuccess {
+                showBanner(
+                    if (isGroq) "🎙️ Server Groq Whisper Key (Gói 2 Siêu Tiết Kiệm) encrypted & updated!"
+                    else "🔐 Server Gemini API Key encrypted & updated!"
+                )
+                loadAdminVault()
+                refreshCloudHealth()
+                if (!isGroq) refreshGeminiModelsFromApi(silent = true)
+            }.onFailure { err -> showBanner("Failed: ${err.message.orEmpty()}") }
             _cloudSyncBusy.value = false
         }
     }
@@ -632,9 +640,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val effectiveKey = prefs.geminiApiKey.value
         val activeModel = prefs.subtitleConfig.value.geminiModelId
         if (cleanInputKey.isNotEmpty()) {
-            refreshGeminiModelsFromApi(cleanInputKey, silent = true)
+            val isGroq = cleanInputKey.startsWith("gsk_")
+            if (!isGroq) {
+                refreshGeminiModelsFromApi(cleanInputKey, silent = true)
+            }
             if (!silent) {
-                val msg = if (isTvHardware) {
+                val msg = if (isGroq) {
+                    "🎙️ Đã lưu Groq Whisper Key (Gói 2 giảm ~98% Token Audio)!"
+                } else if (isTvHardware) {
                     "💾 Đã lưu cố định Gemini Key trên TV ($activeModel)!"
                 } else {
                     "💾 Đã lưu cố định Gemini Key trong máy ($activeModel) & tự đồng bộ sang TV!"

@@ -356,7 +356,8 @@ class ModernVodSource(
                     MovieItem(
                         id = "modern_$slug",
                         title = name,
-                        originalTitle = originName,
+                        originalTitle = originName.ifBlank { name },
+                        titleVi = name,
                         year = year,
                         country = resolvedCountry,
                         genre = genres,

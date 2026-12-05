@@ -94,6 +94,8 @@ import com.phyll.filmhub.model.WatchProgress
 import com.phyll.filmhub.ui.components.MovieCard
 import com.phyll.filmhub.ui.i18n.AppLanguage
 import com.phyll.filmhub.ui.i18n.LocalAppStrings
+import com.phyll.filmhub.ui.i18n.primaryOriginalTitle
+import com.phyll.filmhub.ui.i18n.rememberTranslatedMovieSubtitle
 import com.phyll.filmhub.ui.theme.AmbientCinemaBackdropBrush
 import com.phyll.filmhub.ui.theme.BrandEmeraldVioletBrush
 import com.phyll.filmhub.ui.theme.BrandNeonGlassBorderBrush
@@ -934,6 +936,8 @@ private fun HeroSpotlightBanner(
     onDetailClick: () -> Unit
 ) {
     val s = LocalAppStrings.current
+    val heroOrigTitle = movie.primaryOriginalTitle()
+    val heroTranslatedSub = rememberTranslatedMovieSubtitle(movie)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1025,13 +1029,25 @@ private fun HeroSpotlightBanner(
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = movie.title,
+                text = heroOrigTitle,
                 color = Color.White,
                 fontSize = if (isWide) 28.sp else 21.sp,
                 fontWeight = FontWeight.Black,
                 maxLines = if (isWide) 1 else 2,
                 overflow = TextOverflow.Ellipsis
             )
+
+            if (heroTranslatedSub.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = heroTranslatedSub,
+                    color = EmeraldNeon,
+                    fontSize = if (isWide) 15.sp else 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             if (isWide && movie.description.isNotBlank()) {
                 Spacer(modifier = Modifier.height(5.dp))
@@ -1477,20 +1493,23 @@ private fun MyListModalDialog(
                                     )
                                 }
                             }
+                            val itemOrig = movie.primaryOriginalTitle()
+                            val itemSub = rememberTranslatedMovieSubtitle(movie)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = movie.title,
+                                    text = itemOrig,
                                     color = TextPrimary,
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (movie.originalTitle.isNotBlank() && !movie.originalTitle.equals(movie.title, true)) {
+                                if (itemSub.isNotBlank()) {
                                     Text(
-                                        text = movie.originalTitle,
-                                        color = TextSecondary,
+                                        text = itemSub,
+                                        color = EmeraldNeon.copy(alpha = 0.9f),
                                         fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )

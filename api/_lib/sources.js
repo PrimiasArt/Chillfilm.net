@@ -171,6 +171,73 @@ export async function listDynamicSources({ onlyEnabled = true, skipOffline = fal
   }
 }
 
+/* ==================== TITLE CLEANUP HELPERS ==================== */
+const RE_VI_DIACRITICS = /[àáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ]/i;
+const RE_HANZI = /[\u4e00-\u9fff]/;
+const RE_HANGUL = /[\uac00-\ud7af]/;
+const RE_KANA = /[\u3040-\u30ff]/;
+const RE_THAI = /[\u0e00-\u0e7f]/;
+
+export function isLikelyMacCmsPinyinSlug(str) {
+  const s = String(str || '').trim();
+  if (!s) return true;
+  // MacCMS vod_en is typically lowercase concatenated pinyin+digits without spaces, e.g. "qingzhihuaqizhisen" or "xiangcundujia2"
+  if (!/\s/.test(s) && /^[a-z0-9_-]+$/.test(s) && s.length >= 6) return true;
+  if (/^[\s,./_-]+$/.test(s)) return true;
+  return false;
+}
+
+export function cleanLocalizedViTitle(rawVi, rawOrigin) {
+  let vi = String(rawVi || '').trim();
+  const orig = String(rawOrigin || '').trim();
+  if (!vi) return '';
+  if (orig && vi.length > orig.length + 2) {
+    const escaped = orig.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    vi = vi.replace(new RegExp(`\\s*\\(\\s*${escaped}\\s*\\)\\s*$`, 'i'), '').trim();
+  }
+  return vi || String(rawVi || '').trim();
+}
+
+export function extractMacCmsOriginalTitle(v, normalizedCountries = []) {
+  const vodName = String(v?.vod_name || '').trim();
+  const rawSub = String(v?.vod_sub || '').trim();
+  const rawEn = String(v?.vod_en || '').trim();
+  const areaStr = normalizedCountries.join(' ').toLowerCase();
+
+  // Chinese / HK / TW productions: the Chinese vod_name IS the authentic original title
+  if (/(china|hong kong|taiwan)/i.test(areaStr) && RE_HANZI.test(vodName)) {
+    return vodName;
+  }
+
+  const subAliases = rawSub
+    .split(/\s*[/|,;、]\s*/)
+    .map((s) => s.trim())
+    .filter((s) => s && s.length >= 2 && s.length <= 120);
+
+  if (areaStr.includes('korea')) {
+    const kr = subAliases.find((a) => RE_HANGUL.test(a));
+    if (kr) return kr;
+  }
+  if (areaStr.includes('japan')) {
+    const jp = subAliases.find((a) => RE_KANA.test(a));
+    if (jp) return jp;
+  }
+  if (areaStr.includes('thailand')) {
+    const th = subAliases.find((a) => RE_THAI.test(a));
+    if (th) return th;
+  }
+  // International / English alias without Chinese characters
+  const latinAlias = subAliases.find((a) => /[A-Za-z]{2,}/.test(a) && !RE_HANZI.test(a) && !isLikelyMacCmsPinyinSlug(a));
+  if (latinAlias) return latinAlias;
+
+  // Accept vod_en ONLY if it is a genuine spaced or properly capitalized title (never a lowercase pinyin slug)
+  if (rawEn && !RE_HANZI.test(rawEn) && !isLikelyMacCmsPinyinSlug(rawEn) && (/\s/.test(rawEn) || /^[A-Z][a-zA-Z0-9:' -]{1,50}$/.test(rawEn))) {
+    return rawEn;
+  }
+
+  return vodName;
+}
+
 /* ==================== 1. KKPHIM / PHIMAPI COMPATIBLE PARSER ==================== */
 export function mapPhimItem(m, { cdnDomain = PHIM_CDN, source = 'phimapi', sourceId = '', sourceName = 'KKPhim' } = {}) {
   if (!m || !m.slug || !m.name) return null;
@@ -182,13 +249,20 @@ export function mapPhimItem(m, { cdnDomain = PHIM_CDN, source = 'phimapi', sourc
     : [];
   const voteAvg = Number(m.tmdb?.vote_average || m.imdb?.vote_average || 0);
   const yearNum = Number(m.year || 0);
+  const rawName = String(m.name).trim();
+  const rawOrig = String(m.origin_name || '').trim();
+  const cleanVi = cleanLocalizedViTitle(rawName, rawOrig);
+  const isVnMovie = countries.some((c) => /việt nam|vietnam/i.test(c));
+  const origTitle = isVnMovie ? (cleanVi || rawOrig) : (rawOrig || cleanVi);
   return {
     slug: String(m.slug).trim(),
     source,
     sourceId,
     sourceName,
-    name: String(m.name).trim(),
-    origin_name: String(m.origin_name || '').trim(),
+    name: cleanVi || rawName,
+    nameVi: cleanVi || (RE_VI_DIACRITICS.test(rawName) ? rawName : ''),
+    nameEn: !isVnMovie && rawOrig && !RE_VI_DIACRITICS.test(rawOrig) && !RE_HANZI.test(rawOrig) ? rawOrig : '',
+    origin_name: origTitle,
     type: String(m.type || '').trim(),
     year: yearNum ? String(yearNum) : '',
     quality: String(m.quality || 'FHD').trim(),
@@ -233,7 +307,7 @@ export async function fetchArchiveCinema({ query = '', country = '', page = 1, r
   };
 
   let qParts = [
-    'collection:(feature_films OR world_cinema OR sci_fi_thriller_films OR comedy_films OR Film_Noir OR classic_tv OR animationandcartoons)',
+    'collection:(feature_films OR world_cinema OR sci_fi_thriller_films OR comedy_films OR Film_Noir OR classic_tv OR animationandcartoons OR silent_films OR opensource_movies)',
     'mediatype:movies',
   ];
   if (query && query.trim()) {
@@ -261,13 +335,14 @@ export async function fetchArchiveCinema({ query = '', country = '', page = 1, r
           ? [String(d.subject)]
           : [];
       const thumb = `https://archive.org/services/img/${encodeURIComponent(id)}`;
+      const rawTitle = String(d.title).trim();
       return {
         slug: id,
         source: 'archive',
         sourceId: 'archive_builtin',
         sourceName: 'Internet Archive',
-        name: String(d.title).trim(),
-        origin_name: 'World Public Cinema',
+        name: rawTitle,
+        origin_name: rawTitle,
         type: 'single',
         year: d.year ? String(d.year).slice(0, 4) : '',
         quality: 'HD • Free',
@@ -295,8 +370,8 @@ export async function resolveArchiveDetail(identifier, blockedTerms = []) {
   const subjects = Array.isArray(md.subject) ? md.subject.map(String) : md.subject ? [String(md.subject)] : [];
   const candidate = {
     slug: cleanId,
-    name: String(md.title || cleanId),
-    origin_name: String(md.creator || 'World Public Cinema'),
+    name: String(md.title || cleanId).trim(),
+    origin_name: String(md.title || cleanId).trim(),
     genres: subjects,
     content: stripHtml(Array.isArray(md.description) ? md.description[0] : md.description || ''),
   };
@@ -449,8 +524,9 @@ export async function fetchMacCmsSourceWithStats(source, { query = '', page = 1,
   const mapped = list
     .filter((v) => v && v.vod_id && v.vod_name && String(v.vod_play_url || '').includes('.m3u8'))
     .map((v) => {
-      const enSub = String(v.vod_sub || '').trim();
-      const originLabel = enSub && !/^[\s,]+$/.test(enSub) ? enSub : String(v.vod_en || '').trim();
+      const vodName = String(v.vod_name || '').trim();
+      const countries = normalizeMacCmsArea(v.vod_area, source.countryHint);
+      const originLabel = extractMacCmsOriginalTitle(v, countries);
       const remarks = String(v.vod_remarks || '').trim();
       const isSingle = /hd|tc|ts|bd|1080|4k|正片|full|完结电影/i.test(remarks) || String(v.type_name || '').includes('片');
       return {
@@ -458,8 +534,9 @@ export async function fetchMacCmsSourceWithStats(source, { query = '', page = 1,
         source: 'maccms',
         sourceId: source.id,
         sourceName: source.name,
-        name: String(v.vod_name).trim(),
-        origin_name: originLabel,
+        name: vodName,
+        nameZh: RE_HANZI.test(vodName) ? vodName : '',
+        origin_name: originLabel || vodName,
         type: isSingle ? 'single' : 'series',
         year: String(v.vod_year || '').trim().slice(0, 4),
         quality: (remarks || 'HD').slice(0, 18),
@@ -470,7 +547,7 @@ export async function fetchMacCmsSourceWithStats(source, { query = '', page = 1,
         // Preserve raw Chinese type_name for Hard VN-Safe anti-porn inspection!
         type_name: String(v.type_name || ''),
         category: [v.type_name, ...(String(v.vod_class || '').split(','))].filter(Boolean),
-        countries: normalizeMacCmsArea(v.vod_area, source.countryHint),
+        countries,
         imdbId: '',
         tmdbScore: Number(v.vod_douban_score || v.vod_score || 0) || 0,
         content: stripHtml(v.vod_content || v.vod_blurb || '').slice(0, 260),
@@ -501,10 +578,12 @@ export async function resolveMacCmsDetail(source, vodId, blockedTerms = []) {
   const v = Array.isArray(json?.list) ? json.list[0] : null;
   if (!v) return null;
 
+  const normCountries = normalizeMacCmsArea(v.vod_area, source.countryHint);
+  const cleanOrig = extractMacCmsOriginalTitle(v, normCountries);
   const checkObj = {
     slug: String(v.vod_id || vodId),
-    name: String(v.vod_name || ''),
-    origin_name: String(v.vod_en || v.vod_sub || ''),
+    name: String(v.vod_name || '').trim(),
+    origin_name: cleanOrig,
     type_name: String(v.type_name || ''),
     genres: [v.type_name, ...(String(v.vod_class || '').split(','))].filter(Boolean),
     content: stripHtml(v.vod_content || v.vod_blurb || ''),
@@ -542,6 +621,7 @@ export async function resolveMacCmsDetail(source, vodId, blockedTerms = []) {
     source: 'maccms',
     sourceId: source.id,
     name: checkObj.name,
+    nameZh: RE_HANZI.test(checkObj.name) ? checkObj.name : '',
     origin_name: checkObj.origin_name,
     year: String(v.vod_year || ''),
     quality: String(v.vod_remarks || 'HD'),
@@ -596,7 +676,7 @@ export async function fetchM3uCinemaList(m3uUrl, { sourceId = 'iptv_movies', sou
             sourceName,
             streamUrl: line,
             name: meta.title,
-            origin_name: `${sourceName} • ${grp}`,
+            origin_name: meta.title,
             type: 'live',
             year: 'LIVE',
             quality: 'LIVE',
@@ -619,13 +699,266 @@ export async function fetchM3uCinemaList(m3uUrl, { sourceId = 'iptv_movies', sou
   return filterSafeMovies(items, blockedTerms);
 }
 
-/* ==================== 5. FETCH ANY DYNAMIC ADMIN SOURCE ==================== */
+/* ==================== 5. NGUONC CINEMA CONNECTOR & WIKIMEDIA PUBLIC CINEMA ==================== */
+export const NGUONC_BASE = 'https://phim.nguonc.com/api';
+
+export function mapNguonCItem(m, { sourceId = 'builtin_nguonc', sourceName = 'NguonC Cinema' } = {}) {
+  if (!m || !m.slug || !(m.name || m.original_name)) return null;
+  const rawVi = String(m.name || '').trim();
+  const rawOrig = String(m.original_name || m.origin_name || '').trim();
+  const cleanVi = cleanLocalizedViTitle(rawVi, rawOrig);
+  const orig = rawOrig || cleanVi;
+  const epCur = String(m.current_episode || '').trim();
+  const totalEps = Number(m.total_episodes || 0);
+  const isSingle = totalEps === 1 || /full/i.test(epCur);
+  return {
+    slug: String(m.slug).trim(),
+    source: 'nguonc',
+    sourceId,
+    sourceName,
+    name: cleanVi || rawVi || orig,
+    nameVi: cleanVi || rawVi,
+    nameEn: rawOrig && !RE_VI_DIACRITICS.test(rawOrig) && !RE_HANZI.test(rawOrig) ? rawOrig : '',
+    origin_name: orig,
+    type: isSingle ? 'single' : 'series',
+    year: m.year ? String(m.year).slice(0, 4) : '',
+    quality: String(m.quality || 'HD').trim(),
+    time: String(m.time || '').trim(),
+    episode_current: epCur,
+    poster: normalizeImage(m.poster_url || m.thumb_url || '', 'https://phim.nguonc.com'),
+    backdrop: normalizeImage(m.thumb_url || m.poster_url || '', 'https://phim.nguonc.com'),
+    genres: [],
+    countries: ['Global'],
+    imdbId: '',
+    tmdbScore: 0,
+    content: stripHtml(m.description || '').slice(0, 260),
+  };
+}
+
+export async function fetchNguonCList({
+  baseUrl = NGUONC_BASE,
+  sourceId = 'builtin_nguonc',
+  sourceName = 'NguonC Cinema',
+  query = '',
+  country = '',
+  category = '',
+  page = 1,
+  blockedTerms = [],
+  timeoutMs = 6500,
+} = {}) {
+  const base = String(baseUrl || NGUONC_BASE).replace(/\/+$/, '');
+  const pg = Math.max(1, page);
+  let url = `${base}/films/phim-moi-cap-nhat?page=${pg}`;
+  if (query && query.trim()) {
+    url = `${base}/films/search?keyword=${encodeURIComponent(query.trim())}&page=${pg}`;
+  } else if (country) {
+    url = `${base}/films/quoc-gia/${encodeURIComponent(country)}?page=${pg}`;
+  } else if (category && ['phim-le', 'phim-bo', 'hoat-hinh', 'tv-shows'].includes(category)) {
+    url = `${base}/films/danh-sach/${encodeURIComponent(category)}?page=${pg}`;
+  }
+  const json = await fetchJsonSafe(url, timeoutMs);
+  const raw = Array.isArray(json?.items) ? json.items : [];
+  const mapped = raw.map((it) => mapNguonCItem(it, { sourceId, sourceName })).filter(Boolean);
+  return filterSafeMovies(mapped, blockedTerms);
+}
+
+export async function resolveNguonCDetail(slug, { baseUrl = NGUONC_BASE, sourceId = 'builtin_nguonc', blockedTerms = [] } = {}) {
+  const cleanSlug = String(slug || '').trim();
+  if (!cleanSlug) return null;
+  const base = String(baseUrl || NGUONC_BASE).replace(/\/+$/, '');
+  const json = await fetchJsonSafe(`${base}/film/${encodeURIComponent(cleanSlug)}`, 6500);
+  const m = json?.movie;
+  if (!m || (!m.name && !m.slug)) return null;
+
+  const catGroups = m.category && typeof m.category === 'object' ? Object.values(m.category) : [];
+  const genres = [];
+  const countries = [];
+  let yearFromCat = '';
+  for (const grp of catGroups) {
+    const gName = String(grp?.group?.name || '').toLowerCase();
+    const list = Array.isArray(grp?.list) ? grp.list.map((x) => String(x?.name || '').trim()).filter(Boolean) : [];
+    if (gName.includes('quốc gia')) countries.push(...list);
+    else if (gName.includes('năm')) yearFromCat = list[0] || yearFromCat;
+    else if (gName.includes('thể loại')) genres.push(...list);
+  }
+
+  const rawVi = String(m.name || cleanSlug).trim();
+  const rawOrig = String(m.original_name || '').trim();
+  const cleanVi = cleanLocalizedViTitle(rawVi, rawOrig);
+
+  const checkObj = {
+    slug: m.slug || cleanSlug,
+    name: cleanVi || rawVi,
+    origin_name: rawOrig || cleanVi,
+    genres,
+    content: stripHtml(m.description || ''),
+  };
+  if (isBlockedContent(checkObj, blockedTerms)) return { blocked: true };
+
+  // Extract any direct .m3u8 streams from NguonC episodes + cross-resolve direct HLS from KKPhim by slug or original title
+  const directNguonServers = (Array.isArray(m.episodes) ? m.episodes : [])
+    .map((s) => ({
+      server_name: s.server_name || 'NguonC',
+      episodes: (Array.isArray(s.items) ? s.items : [])
+        .map((ep, idx) => ({
+          name: String(ep?.name || `Tập ${idx + 1}`),
+          slug: String(ep?.slug || `tap-${idx + 1}`),
+          link_m3u8: String(ep?.m3u8 || '').trim(),
+          link_embed: String(ep?.embed || '').trim(),
+        }))
+        .filter((ep) => ep.link_m3u8.startsWith('http')),
+    }))
+    .filter((s) => s.episodes.length > 0);
+
+  const embedNguonServers = (Array.isArray(m.episodes) ? m.episodes : [])
+    .map((s) => ({
+      server_name: `${s.server_name || 'NguonC'} (Embed)`,
+      episodes: (Array.isArray(s.items) ? s.items : [])
+        .map((ep, idx) => ({
+          name: String(ep?.name || `Tập ${idx + 1}`),
+          slug: String(ep?.slug || `tap-${idx + 1}`),
+          link_m3u8: '',
+          link_embed: String(ep?.embed || '').trim(),
+          isEmbed: true,
+        }))
+        .filter((ep) => ep.link_embed.startsWith('http')),
+    }))
+    .filter((s) => s.episodes.length > 0);
+
+  let servers = [...directNguonServers];
+  if (!servers.length) {
+    // Cross-resolve direct .m3u8 HLS from KKPhim by exact slug, then by stripped original / Vietnamese title search
+    let kkJson = await fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(cleanSlug)}`, 4500);
+    if (!kkJson?.episodes?.length && (rawOrig || cleanVi)) {
+      const stripSeason = (s) => String(s || '').replace(/\s*\((?:season|phần|phan|part|tập)\s*\d+[^)]*\)/gi, '').trim();
+      const searchKw = stripSeason(rawOrig) || stripSeason(cleanVi) || rawOrig || cleanVi;
+      const searchRes = await fetchJsonSafe(`${PHIM_API}/v1/api/tim-kiem?keyword=${encodeURIComponent(searchKw)}&limit=6`, 4000);
+      const candidates = searchRes?.data?.items || searchRes?.items || [];
+      const matched = candidates.find((c) => {
+        const cOrig = stripSeason(c?.origin_name).toLowerCase();
+        const cVi = stripSeason(c?.name).toLowerCase();
+        return (rawOrig && cOrig === stripSeason(rawOrig).toLowerCase()) || (cleanVi && cVi === stripSeason(cleanVi).toLowerCase());
+      }) || candidates[0];
+      if (matched?.slug) {
+        kkJson = await fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(matched.slug)}`, 4500);
+      }
+    }
+    if (Array.isArray(kkJson?.episodes)) {
+      servers = kkJson.episodes
+        .map((s) => ({
+          server_name: s.server_name || 'HLS Server',
+          episodes: (s.server_data || []).filter((e) => e.link_m3u8),
+        }))
+        .filter((s) => s.episodes.length);
+    }
+  }
+
+  const parseNames = (raw) =>
+    String(raw || '')
+      .split(/[,，/|]+/)
+      .map((x) => x.trim())
+      .filter((x) => x && x.length <= 60 && !/^đang cập nhật|unknown|n\/a$/i.test(x))
+      .slice(0, 12);
+
+  return {
+    slug: m.slug || cleanSlug,
+    source: 'nguonc',
+    sourceId,
+    name: cleanVi || rawVi,
+    nameVi: cleanVi || rawVi,
+    nameEn: rawOrig && !RE_VI_DIACRITICS.test(rawOrig) ? rawOrig : '',
+    origin_name: rawOrig || cleanVi || rawVi,
+    year: String(m.year || yearFromCat || '').slice(0, 4),
+    quality: String(m.quality || 'HD'),
+    episode_current: String(m.current_episode || (servers[0]?.episodes?.length ? `Tập ${servers[0].episodes.length}` : 'Full')),
+    time: String(m.time || ''),
+    content: checkObj.content,
+    imdbId: String(m.imdb?.id || '').startsWith('tt') ? String(m.imdb.id) : '',
+    tmdbScore: Number(m.tmdb?.vote_average || 0) || 0,
+    genres: genres.slice(0, 5),
+    countries: countries.length ? countries.slice(0, 3) : ['Global'],
+    actors: parseNames(m.casts),
+    directors: parseNames(m.director),
+    trailerUrl: '',
+    type: (servers[0]?.episodes?.length || Number(m.total_episodes || 1)) > 1 ? 'series' : 'single',
+    poster: normalizeImage(m.poster_url || m.thumb_url || '', 'https://phim.nguonc.com'),
+    backdrop: normalizeImage(m.thumb_url || m.poster_url || '', 'https://phim.nguonc.com'),
+    servers: [...servers, ...embedNguonServers],
+  };
+}
+
+export async function fetchWikimediaCinema({ query = '', limit = 18, blockedTerms = [] } = {}) {
+  const searchStr = query && query.trim()
+    ? `filetype:video ${query.trim()} film`
+    : 'filetype:video "feature film" OR "full movie"';
+  const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(searchStr)}&gsrlimit=${Math.min(30, limit + 6)}&prop=imageinfo&iiprop=url|size|mime|iiurlwidth&iiurlwidth=480&format=json`;
+  const json = await fetchJsonSafe(url, 7500);
+  const pages = Object.values(json?.query?.pages || {});
+  const mapped = pages
+    .map((p) => {
+      const info = p?.imageinfo?.[0];
+      const videoUrl = String(info?.url || '').trim();
+      const mime = String(info?.mime || '').toLowerCase();
+      if (!videoUrl || (!mime.includes('webm') && !mime.includes('mp4') && !/\.(webm|mp4)(\?|$)/i.test(videoUrl))) {
+        return null;
+      }
+      if (Number(info?.size || 0) > 0 && Number(info.size) < 5_000_000) return null;
+      const cleanTitle = String(p.title || '')
+        .replace(/^File:/i, '')
+        .replace(/\.(webm|mp4|ogv)$/i, '')
+        .replace(/_/g, ' ')
+        .trim();
+      if (!cleanTitle) return null;
+      const yearMatch = cleanTitle.match(/\((\d{4})\)/);
+      const titleNoYear = cleanTitle.replace(/\s*\(\d{4}\).*$/, '').trim() || cleanTitle;
+      const slug = `wiki_${Buffer.from(String(p.pageid || cleanTitle)).toString('base64url').slice(0, 32)}`;
+      return {
+        slug,
+        source: 'direct',
+        sourceId: 'builtin_wikimedia',
+        sourceName: 'Wikimedia Cinema',
+        streamUrl: videoUrl,
+        name: titleNoYear,
+        nameEn: titleNoYear,
+        origin_name: titleNoYear,
+        type: 'single',
+        year: yearMatch ? yearMatch[1] : 'Classic',
+        quality: 'HD • Public',
+        episode_current: 'Full',
+        poster: String(info?.thumburl || ''),
+        backdrop: String(info?.thumburl || ''),
+        genres: ['Public Cinema'],
+        countries: ['Global'],
+        imdbId: '',
+        tmdbScore: 0,
+        content: `Public domain cinema feature from Wikimedia Commons (${cleanTitle})`,
+      };
+    })
+    .filter(Boolean)
+    .slice(0, limit);
+  return filterSafeMovies(mapped, blockedTerms);
+}
+
+/* ==================== 6. FETCH ANY DYNAMIC ADMIN SOURCE ==================== */
 export async function fetchFromDynamicSource(source, { query = '', page = 1, blockedTerms = [] } = {}) {
   if (!source || !source.enabled || !isSafeSourceUrl(source.baseUrl)) return [];
   const base = source.baseUrl.replace(/\/+$/, '');
 
-  if (source.sourceType === 'MACCMS_JSON') {
+  if (source.sourceType === 'MACCMS_JSON' || source.sourceType === 'MACCMS_V10') {
     return fetchMacCmsSource(source, { query, page, blockedTerms });
+  }
+  if (source.sourceType === 'NGUONC_JSON') {
+    return fetchNguonCList({
+      baseUrl: source.baseUrl,
+      sourceId: source.id,
+      sourceName: source.name,
+      query,
+      page,
+      blockedTerms,
+    });
+  }
+  if (source.sourceType === 'WIKIMEDIA_CINEMA') {
+    return fetchWikimediaCinema({ query, limit: 20, blockedTerms });
   }
   if (source.sourceType === 'M3U_PLAYLIST') {
     return fetchM3uCinemaList(source.baseUrl, {

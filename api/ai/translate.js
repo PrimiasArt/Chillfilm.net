@@ -1,5 +1,5 @@
 import { metric } from '@vercel/functions';
-import { ensureSchema, getServerGeminiConfig, getSql, normalizeMovieSlug } from '../_lib/db.js';
+import { getServerGeminiConfig, getSql, normalizeMovieSlug } from '../_lib/db.js';
 import {
   checkAndIncrementAiQuota,
   jsonResponse,
@@ -7,7 +7,12 @@ import {
   readJsonBody,
   requireAuth,
 } from '../_lib/auth.js';
-import { polishSubtitleTextsServerSide, translateTextsServerSide } from '../_lib/gemini.js';
+import {
+  polishSubtitleTextsServerSide,
+  translateHybridSelectiveServerSide,
+  translateTextsServerSide,
+} from '../_lib/gemini.js';
+import { applyGlossaryTermsToText, translateGoogleFreeServerSide } from '../_lib/groq.js';
 
 export async function OPTIONS() {
   return optionsResponse();
@@ -31,26 +36,46 @@ export async function POST(request) {
     if (!rawTexts.length) {
       return jsonResponse({ error: 'texts or cues array is required' }, 400);
     }
-    if (rawTexts.length > 80) {
-      return jsonResponse({ error: 'Maximum 80 lines per batch' }, 400);
+    if (rawTexts.length > 120) {
+      return jsonResponse({ error: 'Maximum 120 lines per batch' }, 400);
     }
 
     const targetLang = String(body.targetLang || 'vi').trim();
+    const mode = String(body.mode || 'translate').trim().toLowerCase(); // 'translate' | 'hybrid' | 'polish' | 'free'
+    const costMode = String(body.costMode || 'economy').trim().toLowerCase(); // 'economy' | 'free' | 'full'
     let movieContext = body.movieContext || null;
     const needGlossaryFetch = Boolean(movieContext && movieContext.slug && !movieContext.glossary);
 
-    // Parallelize Server AI Config + Daily Quota + Saved Glossary lookup (saves ~400-600ms per batch!)
+    const isZeroTokenFree = mode === 'free' || costMode === 'free';
     const [aiCfg, quota, glossaryRows] = await Promise.all([
       getServerGeminiConfig(),
-      checkAndIncrementAiQuota(user, { cuesDelta: rawTexts.length }),
+      isZeroTokenFree
+        ? Promise.resolve({ allowed: true, used: 0, limit: 0 })
+        : checkAndIncrementAiQuota(user, { cuesDelta: mode === 'hybrid' || costMode === 'economy' ? Math.max(1, Math.ceil(rawTexts.length * 0.3)) : rawTexts.length }),
       needGlossaryFetch
         ? getSql()`SELECT glossary_json FROM nki_movie_glossaries WHERE movie_slug = ${normalizeMovieSlug(movieContext.slug)} LIMIT 1`.catch(() => [])
         : Promise.resolve([]),
     ]);
-    if (!aiCfg.apiKey) {
-      metric('ai.translate', 1, { outcome: 'no_server_key' });
-      return jsonResponse({ error: 'Server Gemini API Key is not configured yet by Admin' }, 503);
+
+    if (needGlossaryFetch && glossaryRows?.[0]?.glossary_json) {
+      movieContext = { ...movieContext, glossary: glossaryRows[0].glossary_json };
     }
+
+    // 0-Token Free Neural + Glossary mode (also automatic graceful fallback if server has no Gemini key!)
+    if (isZeroTokenFree || !aiCfg.apiKey) {
+      const glossary = movieContext?.glossary || null;
+      const freeOut = await translateGoogleFreeServerSide(rawTexts, targetLang, glossary);
+      const translated = freeOut.map((t) => applyGlossaryTermsToText(t, glossary));
+      metric('ai.translate', 1, { outcome: 'success_free', mode: 'free' });
+      return jsonResponse({
+        ok: true,
+        translated,
+        polished: false,
+        modelUsed: 'google-free+glossary',
+        quota,
+      });
+    }
+
     if (!quota.allowed) {
       metric('ai.translate', 1, { outcome: 'quota_exceeded' });
       return jsonResponse(
@@ -58,35 +83,46 @@ export async function POST(request) {
         429
       );
     }
-    if (needGlossaryFetch && glossaryRows?.[0]?.glossary_json) {
-      movieContext = { ...movieContext, glossary: glossaryRows[0].glossary_json };
+
+    const preferredModel = String(body.model || aiCfg.defaultModel || 'gemini-flash-lite-latest').trim();
+    const economyMode = costMode !== 'full';
+
+    let result;
+    if (mode === 'polish') {
+      result = await polishSubtitleTextsServerSide({
+        texts: rawTexts,
+        targetLang,
+        apiKey: aiCfg.apiKey,
+        preferredModel,
+        economyMode,
+        movieContext,
+      });
+    } else if (mode === 'hybrid' || (mode === 'translate' && costMode === 'economy')) {
+      result = await translateHybridSelectiveServerSide({
+        texts: rawTexts,
+        targetLang,
+        apiKey: aiCfg.apiKey,
+        preferredModel,
+        movieContext,
+      });
+    } else {
+      result = await translateTextsServerSide({
+        texts: rawTexts,
+        targetLang,
+        apiKey: aiCfg.apiKey,
+        preferredModel,
+        economyMode,
+        movieContext,
+      });
     }
 
-    const mode = String(body.mode || 'translate').trim().toLowerCase();
-    const isPolish = mode === 'polish';
-    const preferredModel = String(body.model || aiCfg.defaultModel || 'gemini-2.5-flash').trim();
-    const { translated, modelUsed } = isPolish
-      ? await polishSubtitleTextsServerSide({
-          texts: rawTexts,
-          targetLang,
-          apiKey: aiCfg.apiKey,
-          preferredModel,
-          movieContext,
-        })
-      : await translateTextsServerSide({
-          texts: rawTexts,
-          targetLang,
-          apiKey: aiCfg.apiKey,
-          preferredModel,
-          movieContext,
-        });
-
-    metric('ai.translate', 1, { outcome: 'success', mode: isPolish ? 'polish' : 'translate', model: modelUsed });
+    metric('ai.translate', 1, { outcome: 'success', mode, model: result.modelUsed });
     return jsonResponse({
       ok: true,
-      translated,
-      polished: isPolish,
-      modelUsed,
+      translated: result.translated,
+      polished: mode === 'polish' || Boolean(result.polishedCount),
+      polishedCount: result.polishedCount ?? (mode === 'polish' ? rawTexts.length : 0),
+      modelUsed: result.modelUsed,
       quota,
     });
   } catch (err) {

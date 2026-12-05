@@ -27,12 +27,60 @@ import {
 
 export const VERIFIED_BUILTIN_SOURCES = [
   {
+    id: 'builtin_suoni',
+    name: 'Suoni Ultra-Fast Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://suoniapi.com/api.php/provide/vod',
+    countryHint: 'Global (KR/JP/US/EU/TH/CN)',
+    priority: 8,
+  },
+  {
+    id: 'builtin_jyzy',
+    name: 'Jinying Global Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://jyzyapi.com/api.php/provide/vod',
+    countryHint: 'Global (US/KR/JP/TH/CN)',
+    priority: 9,
+  },
+  {
     id: 'builtin_ffzy',
     name: 'Feifan Global Cinema',
     sourceType: 'MACCMS_JSON',
     baseUrl: 'https://api.ffzyapi.com/api.php/provide/vod',
     countryHint: 'Global (JP/KR/US/EU/TH/CN)',
     priority: 10,
+  },
+  {
+    id: 'builtin_nguonc',
+    name: 'NguonC Multi-Country Cinema',
+    sourceType: 'NGUONC_JSON',
+    baseUrl: 'https://phim.nguonc.com/api',
+    countryHint: 'Global (36 Countries)',
+    priority: 11,
+  },
+  {
+    id: 'builtin_huya',
+    name: 'Huya HD Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://www.huyaapi.com/api.php/provide/vod',
+    countryHint: 'Global & Asian HD',
+    priority: 12,
+  },
+  {
+    id: 'builtin_wujin',
+    name: 'Wujin International VOD',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://api.wujinapi.me/api.php/provide/vod',
+    countryHint: 'Global (US/EU/KR/JP/CN)',
+    priority: 13,
+  },
+  {
+    id: 'builtin_hongniu',
+    name: 'Hongniu World Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://www.hongniuzy2.com/api.php/provide/vod',
+    countryHint: 'World Blockbusters',
+    priority: 14,
   },
   {
     id: 'builtin_lzi',
@@ -43,12 +91,52 @@ export const VERIFIED_BUILTIN_SOURCES = [
     priority: 15,
   },
   {
+    id: 'builtin_guangsu',
+    name: 'Guangsu Fast VOD',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://api.guangsuapi.com/api.php/provide/vod',
+    countryHint: 'Global & Asian Series',
+    priority: 16,
+  },
+  {
+    id: 'builtin_zuidazy',
+    name: 'Zuidazy Blockbusters',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://api.zuidapi.com/api.php/provide/vod',
+    countryHint: 'Hollywood & Asian Cinema',
+    priority: 17,
+  },
+  {
+    id: 'builtin_jisu',
+    name: 'Jisu Global Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://jszyapi.com/api.php/provide/vod',
+    countryHint: 'Global (118k+ Catalog)',
+    priority: 18,
+  },
+  {
+    id: 'builtin_ikun',
+    name: 'Ikun Cinema Hub',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://ikunzyapi.com/api.php/provide/vod',
+    countryHint: 'KR/JP/US/CN Cinema',
+    priority: 19,
+  },
+  {
     id: 'builtin_yhzy',
     name: 'Yinghua World Cinema',
     sourceType: 'MACCMS_JSON',
     baseUrl: 'https://m3u8.apiyhzy.com/api.php/provide/vod',
     countryHint: 'Europe / UK / US / Asia',
     priority: 20,
+  },
+  {
+    id: 'builtin_360zy',
+    name: '360 Global Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://360zy.com/api.php/provide/vod',
+    countryHint: 'Global Movies & Drama',
+    priority: 22,
   },
   {
     id: 'builtin_bfzy',
@@ -59,12 +147,52 @@ export const VERIFIED_BUILTIN_SOURCES = [
     priority: 25,
   },
   {
+    id: 'builtin_subo',
+    name: 'Subo World VOD',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://subocaiji.com/api.php/provide/vod',
+    countryHint: 'Global Movies & Series',
+    priority: 27,
+  },
+  {
+    id: 'builtin_niuniu',
+    name: 'NiuNiu Cinema Hub',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://api.niuniuzy.me/api.php/provide/vod',
+    countryHint: 'Global (126k+ Catalog)',
+    priority: 28,
+  },
+  {
     id: 'builtin_mdzy',
     name: 'Modu Anime & Drama',
     sourceType: 'MACCMS_JSON',
     baseUrl: 'https://www.mdzyapi.com/api.php/provide/vod',
     countryHint: 'Anime & Global Drama',
     priority: 30,
+  },
+  {
+    id: 'builtin_sdzy',
+    name: 'Shandian HD VOD',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://sdzyapi.com/api.php/provide/vod',
+    countryHint: 'Global (126k+ Catalog)',
+    priority: 32,
+  },
+  {
+    id: 'builtin_wikimedia',
+    name: 'Wikimedia Public Cinema',
+    sourceType: 'WIKIMEDIA_CINEMA',
+    baseUrl: 'https://commons.wikimedia.org/w/api.php',
+    countryHint: 'World Public Domain',
+    priority: 36,
+  },
+  {
+    id: 'builtin_iptv_movies',
+    name: 'Live Global Movie Channels',
+    sourceType: 'M3U_PLAYLIST',
+    baseUrl: 'https://iptv-org.github.io/iptv/categories/movies.m3u',
+    countryHint: 'Global Live Movies',
+    priority: 38,
   },
   {
     id: 'builtin_iptv_classic',
@@ -81,6 +209,14 @@ export const VERIFIED_BUILTIN_SOURCES = [
     baseUrl: 'https://iptv-org.github.io/iptv/categories/animation.m3u',
     countryHint: 'Global Live Anime',
     priority: 45,
+  },
+  {
+    id: 'builtin_iptv_doc',
+    name: 'Live Documentary Cinema',
+    sourceType: 'M3U_PLAYLIST',
+    baseUrl: 'https://iptv-org.github.io/iptv/categories/documentary.m3u',
+    countryHint: 'Global Live Docs',
+    priority: 48,
   },
 ];
 
@@ -143,9 +279,13 @@ function mapDbRowToMovie(r) {
     sourceId: String(r.source_id || ''),
     sourceName: String(r.source_name || ''),
     name: String(r.name || ''),
+    nameOrig: String(r.name_orig || ''),
     nameEn: String(r.name_en || ''),
     nameVi: String(r.name_vi || ''),
-    origin_name: String(r.origin_name || ''),
+    nameTh: String(r.name_th || ''),
+    nameZh: String(r.name_zh || ''),
+    nameKo: String(r.name_ko || ''),
+    origin_name: String(r.name_orig || r.origin_name || ''),
     type: String(r.media_type || 'single'),
     year: String(r.year || ''),
     quality: String(r.quality || 'HD'),
@@ -167,18 +307,18 @@ function mapDbRowToMovie(r) {
 }
 
 /**
- * Translates up to 60 newly crawled untranslated MacCMS foreign titles & synopses into
- * BOTH English (`name_en`, `content_en`) and Vietnamese (`name_vi`, `content_vi`) once permanently.
+ * Translates up to 80 newly crawled untranslated catalog titles & synopses into
+ * verified Original Title (`name_orig`) + ALL 5 UI languages (`en`, `vi`, `th`, `zh`, `ko`) permanently.
  */
-async function translatePendingMacCmsItems(sql, maxItems = 60) {
+async function translatePendingMacCmsItems(sql, maxItems = 80) {
   try {
     const aiCfg = await getServerGeminiConfig();
     if (!aiCfg?.apiKey) return 0;
     const pending = await sql`
-      SELECT item_key, name, origin_name, content
+      SELECT item_key, name, origin_name, countries_json, content
       FROM nki_catalog_items
-      WHERE source = 'maccms' AND (name_vi = '' OR name_en = '')
-      ORDER BY updated_at DESC
+      WHERE source <> 'direct' AND (name_vi = '' OR name_en = '' OR name_th = '' OR name_zh = '' OR name_ko = '')
+      ORDER BY CASE WHEN source = 'maccms' THEN 0 ELSE 1 END, updated_at DESC
       LIMIT ${maxItems}
     `;
     if (!pending.length) return 0;
@@ -201,7 +341,7 @@ async function translatePendingMacCmsItems(sql, maxItems = 60) {
     const translatedAll = [];
     for (const res of batchResults) {
       if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-        translatedAll.push(...res.value.filter((x) => x.itemKey && (x.nameEn || x.nameVi)));
+        translatedAll.push(...res.value.filter((x) => x.itemKey && (x.nameEn || x.nameVi || x.nameTh || x.nameZh || x.nameKo)));
       }
     }
     if (!translatedAll.length) return 0;
@@ -211,10 +351,15 @@ async function translatePendingMacCmsItems(sql, maxItems = 60) {
       await Promise.all(
         translatedAll.slice(i, i + BATCH_UPDATE).map((row) => sql`
           UPDATE nki_catalog_items
-          SET name_en = CASE WHEN ${row.nameEn} <> '' THEN ${row.nameEn} ELSE name_en END,
-              name_vi = CASE WHEN ${row.nameVi} <> '' THEN ${row.nameVi} ELSE name_vi END,
-              content_en = CASE WHEN ${row.contentEn} <> '' THEN ${row.contentEn} ELSE content_en END,
-              content_vi = CASE WHEN ${row.contentVi} <> '' THEN ${row.contentVi} ELSE content_vi END
+          SET name_orig = CASE WHEN ${row.nameOrig || ''} <> '' THEN ${row.nameOrig || ''} ELSE name_orig END,
+              origin_name = CASE WHEN ${row.nameOrig || ''} <> '' THEN ${row.nameOrig || ''} ELSE origin_name END,
+              name_en = CASE WHEN ${row.nameEn || ''} <> '' THEN ${row.nameEn || ''} ELSE name_en END,
+              name_vi = CASE WHEN ${row.nameVi || ''} <> '' THEN ${row.nameVi || ''} ELSE name_vi END,
+              name_th = CASE WHEN ${row.nameTh || ''} <> '' THEN ${row.nameTh || ''} ELSE name_th END,
+              name_zh = CASE WHEN ${row.nameZh || ''} <> '' THEN ${row.nameZh || ''} ELSE name_zh END,
+              name_ko = CASE WHEN ${row.nameKo || ''} <> '' THEN ${row.nameKo || ''} ELSE name_ko END,
+              content_en = CASE WHEN ${row.contentEn || ''} <> '' THEN ${row.contentEn || ''} ELSE content_en END,
+              content_vi = CASE WHEN ${row.contentVi || ''} <> '' THEN ${row.contentVi || ''} ELSE content_vi END
           WHERE item_key = ${row.itemKey}
         `)
       );
@@ -222,7 +367,7 @@ async function translatePendingMacCmsItems(sql, maxItems = 60) {
     metric('crawler.items_translated', translatedAll.length);
     return translatedAll.length;
   } catch (err) {
-    console.warn('[crawler] bilingual translation skipped:', err?.message || err);
+    console.warn('[crawler] multilingual translation skipped:', err?.message || err);
     return 0;
   }
 }
@@ -230,11 +375,11 @@ async function translatePendingMacCmsItems(sql, maxItems = 60) {
 async function probeAndCrawlSingleSource(source, blockedTerms) {
   const t0 = Date.now();
   try {
-    if (source.sourceType === 'MACCMS_JSON') {
+    if (source.sourceType === 'MACCMS_JSON' || source.sourceType === 'MACCMS_V10') {
       // Crawl pages 1 & 2 (up to 40 newest direct-.m3u8 titles per MacCMS source)
       const [p1, p2] = await Promise.all([
-        fetchMacCmsSourceWithStats(source, { page: 1, blockedTerms, timeoutMs: 8500 }),
-        fetchMacCmsSourceWithStats(source, { page: 2, blockedTerms, timeoutMs: 8500 }),
+        fetchMacCmsSourceWithStats(source, { page: 1, blockedTerms, timeoutMs: 6500 }),
+        fetchMacCmsSourceWithStats(source, { page: 2, blockedTerms, timeoutMs: 6500 }),
       ]);
       const latencyMs = Date.now() - t0;
       const ok = p1.ok && (p1.items.length > 0 || p2.items.length > 0);
@@ -337,6 +482,7 @@ async function upsertCatalogItems(sql, items, now) {
         return sql`
           INSERT INTO nki_catalog_items (
             item_key, source, source_id, source_name, slug, name, origin_name,
+            name_en, name_vi, name_zh,
             media_type, year, quality, episode_current, poster, backdrop,
             genres_json, countries_json, imdb_id, tmdb_score, content, stream_url,
             category_tag, first_seen_at, updated_at, last_verified_at
@@ -349,6 +495,9 @@ async function upsertCatalogItems(sql, items, now) {
             ${String(m.slug)},
             ${String(m.name).slice(0, 180)},
             ${String(m.origin_name || '').slice(0, 180)},
+            ${String(m.nameEn || '').slice(0, 180)},
+            ${String(m.nameVi || '').slice(0, 180)},
+            ${String(m.nameZh || '').slice(0, 180)},
             ${String(m.type || 'single').slice(0, 24)},
             ${String(m.year || '').slice(0, 10)},
             ${String(m.quality || 'HD').slice(0, 28)},
@@ -368,7 +517,10 @@ async function upsertCatalogItems(sql, items, now) {
           )
           ON CONFLICT (item_key) DO UPDATE SET
             name = EXCLUDED.name,
-            origin_name = CASE WHEN EXCLUDED.origin_name <> '' THEN EXCLUDED.origin_name ELSE nki_catalog_items.origin_name END,
+            origin_name = CASE WHEN nki_catalog_items.name_orig <> '' THEN nki_catalog_items.name_orig WHEN EXCLUDED.origin_name <> '' THEN EXCLUDED.origin_name ELSE nki_catalog_items.origin_name END,
+            name_en = CASE WHEN nki_catalog_items.name_en <> '' THEN nki_catalog_items.name_en ELSE EXCLUDED.name_en END,
+            name_vi = CASE WHEN nki_catalog_items.name_vi <> '' THEN nki_catalog_items.name_vi ELSE EXCLUDED.name_vi END,
+            name_zh = CASE WHEN nki_catalog_items.name_zh <> '' THEN nki_catalog_items.name_zh ELSE EXCLUDED.name_zh END,
             quality = EXCLUDED.quality,
             episode_current = EXCLUDED.episode_current,
             poster = CASE WHEN EXCLUDED.poster <> '' THEN EXCLUDED.poster ELSE nki_catalog_items.poster END,
@@ -385,13 +537,13 @@ async function upsertCatalogItems(sql, items, now) {
     );
   }
 
-  // Keep Neon catalog lean and fast: prune beyond newest 3,000 verified items
+  // Keep Neon catalog lean and fast: prune beyond newest 6,000 verified items across 24+ sources
   await sql`
     DELETE FROM nki_catalog_items
     WHERE item_key IN (
       SELECT item_key FROM nki_catalog_items
       ORDER BY updated_at DESC
-      OFFSET 3000
+      OFFSET 6000
     )
   `;
 
@@ -437,14 +589,33 @@ export async function runCatalogCrawlAndHealthCheck({
       listDynamicSources({ onlyEnabled: true, skipOffline: false }),
     ]);
 
-    // 1. Crawl Core Built-in Feeds + ALL Enabled Dynamic Sources in parallel!
+    // 1. Crawl Core Built-in Feeds + ALL Enabled Dynamic Sources with bounded concurrency!
+    const crawlSourcesPool = async (sources, concurrency = 8) => {
+      const results = new Array(sources.length);
+      let cursor = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, sources.length) }, async () => {
+          while (cursor < sources.length) {
+            const idx = cursor++;
+            results[idx] = await probeAndCrawlSingleSource(sources[idx], blockedTerms);
+          }
+        })
+      );
+      return results;
+    };
+
     const [
       kkP1,
       kkP2,
       kkP3,
+      kkP4,
+      kkPhimLe,
+      kkPhimBo,
+      kkHoatHinh,
       kkTvShows,
       archiveP1,
       archiveP2,
+      archiveP3,
       sourceResults,
     ] = await Promise.all([
       fetchPhimApiList(`${PHIM_API}/danh-sach/phim-moi-cap-nhat-v3?page=1`, blockedTerms, {
@@ -462,6 +633,26 @@ export async function runCatalogCrawlAndHealthCheck({
         sourceId: 'core_kkphim',
         sourceName: 'KKPhim v3',
       }),
+      fetchPhimApiList(`${PHIM_API}/danh-sach/phim-moi-cap-nhat-v3?page=4`, blockedTerms, {
+        source: 'phimapi',
+        sourceId: 'core_kkphim',
+        sourceName: 'KKPhim v3',
+      }),
+      fetchPhimApiList(`${PHIM_API}/v1/api/danh-sach/phim-le?page=1&sort_field=modified.time&sort_type=desc&limit=24`, blockedTerms, {
+        source: 'phimapi',
+        sourceId: 'core_kkphim',
+        sourceName: 'KKPhim v3',
+      }),
+      fetchPhimApiList(`${PHIM_API}/v1/api/danh-sach/phim-bo?page=1&sort_field=modified.time&sort_type=desc&limit=24`, blockedTerms, {
+        source: 'phimapi',
+        sourceId: 'core_kkphim',
+        sourceName: 'KKPhim v3',
+      }),
+      fetchPhimApiList(`${PHIM_API}/v1/api/danh-sach/hoat-hinh?page=1&sort_field=modified.time&sort_type=desc&limit=20`, blockedTerms, {
+        source: 'phimapi',
+        sourceId: 'core_kkphim',
+        sourceName: 'KKPhim v3',
+      }),
       fetchPhimApiList(`${PHIM_API}/v1/api/danh-sach/tv-shows?page=1&sort_field=modified.time&sort_type=desc&limit=18`, blockedTerms, {
         source: 'phimapi',
         sourceId: 'core_kkphim',
@@ -469,7 +660,8 @@ export async function runCatalogCrawlAndHealthCheck({
       }),
       fetchArchiveCinema({ page: 1, rows: 24, blockedTerms }),
       fetchArchiveCinema({ page: 2, rows: 24, blockedTerms }),
-      Promise.all(enabledSources.map((src) => probeAndCrawlSingleSource(src, blockedTerms))),
+      fetchArchiveCinema({ page: 3, rows: 24, blockedTerms }),
+      crawlSourcesPool(enabledSources, 8),
     ]);
 
     const now = Date.now();
@@ -517,9 +709,14 @@ export async function runCatalogCrawlAndHealthCheck({
       ...kkP1.map((m) => ({ ...m, categoryTag: 'latest' })),
       ...kkP2.map((m) => ({ ...m, categoryTag: 'latest' })),
       ...kkP3.map((m) => ({ ...m, categoryTag: 'latest' })),
+      ...kkP4.map((m) => ({ ...m, categoryTag: 'latest' })),
+      ...kkPhimLe.map((m) => ({ ...m, categoryTag: 'phim_le' })),
+      ...kkPhimBo.map((m) => ({ ...m, categoryTag: 'phim_bo' })),
+      ...kkHoatHinh.map((m) => ({ ...m, categoryTag: 'hoat_hinh' })),
       ...kkTvShows.map((m) => ({ ...m, categoryTag: 'tv_shows' })),
       ...archiveP1.map((m) => ({ ...m, categoryTag: 'archive' })),
       ...archiveP2.map((m) => ({ ...m, categoryTag: 'archive' })),
+      ...archiveP3.map((m) => ({ ...m, categoryTag: 'archive' })),
       ...sourceResults.flatMap((r) => r.items),
     ];
 
@@ -541,8 +738,8 @@ export async function runCatalogCrawlAndHealthCheck({
     const finishedMs = Date.now();
 
     const summary = {
-      coreKkphim: kkP1.length + kkP2.length + kkP3.length + kkTvShows.length,
-      coreArchive: archiveP1.length + archiveP2.length,
+      coreKkphim: kkP1.length + kkP2.length + kkP3.length + kkP4.length + kkPhimLe.length + kkPhimBo.length + kkHoatHinh.length + kkTvShows.length,
+      coreArchive: archiveP1.length + archiveP2.length + archiveP3.length,
       itemsTranslated,
       sources: sourceSummaries,
     };
@@ -622,13 +819,13 @@ export async function getCrawledFeedData(blockedTerms = []) {
         LIMIT 1
       `,
       sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at
         FROM nki_catalog_items
         ORDER BY updated_at DESC
-        LIMIT 260
+        LIMIT 360
       `,
     ]);
 
@@ -708,14 +905,18 @@ export async function searchCrawledCatalog({
     if (query && query.trim()) {
       const pattern = `%${query.trim()}%`;
       rows = await sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at
         FROM nki_catalog_items
         WHERE name ILIKE ${pattern}
+           OR name_orig ILIKE ${pattern}
            OR name_en ILIKE ${pattern}
            OR name_vi ILIKE ${pattern}
+           OR name_th ILIKE ${pattern}
+           OR name_zh ILIKE ${pattern}
+           OR name_ko ILIKE ${pattern}
            OR origin_name ILIKE ${pattern}
            OR source_name ILIKE ${pattern}
         ORDER BY updated_at DESC
@@ -723,7 +924,7 @@ export async function searchCrawledCatalog({
       `;
     } else if (sourceId) {
       rows = await sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at
@@ -738,7 +939,7 @@ export async function searchCrawledCatalog({
       const yVal = String(year || '').trim();
       const minR = Math.max(0, Number(minRating || 0));
       rows = await sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at
@@ -752,7 +953,7 @@ export async function searchCrawledCatalog({
       `;
     } else if (category === 'crawled') {
       rows = await sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at
@@ -782,7 +983,7 @@ export async function findSimilarMovies({ slug = '', genres = [], countries = []
     let rows = [];
     if (gPat || cPat) {
       rows = await sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at
@@ -804,7 +1005,7 @@ export async function findSimilarMovies({ slug = '', genres = [], countries = []
     }
     if (rows.length < 6) {
       const fallback = await sql`
-        SELECT source, source_id, source_name, slug, name, name_en, name_vi, origin_name, media_type,
+        SELECT source, source_id, source_name, slug, name, name_orig, name_en, name_vi, name_th, name_zh, name_ko, origin_name, media_type,
                year, quality, episode_current, poster, backdrop, genres_json,
                countries_json, imdb_id, tmdb_score, content, content_en, content_vi, stream_url,
                category_tag, first_seen_at, updated_at

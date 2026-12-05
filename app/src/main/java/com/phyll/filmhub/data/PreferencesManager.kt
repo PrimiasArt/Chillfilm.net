@@ -61,6 +61,9 @@ class PreferencesManager(context: Context) {
     private val _geminiApiKey = MutableStateFlow(loadPhonePersistedGeminiKey())
     val geminiApiKey: StateFlow<String> = _geminiApiKey.asStateFlow()
 
+    private val _groqApiKey = MutableStateFlow(loadPhonePersistedGroqKey().also { CloudSyncClient.localGroqApiKey = it })
+    val groqApiKey: StateFlow<String> = _groqApiKey.asStateFlow()
+
     private val _managedTvDevices = MutableStateFlow(loadManagedTvDevices())
     val managedTvDevices: StateFlow<List<ManagedTvDevice>> = _managedTvDevices.asStateFlow()
 
@@ -75,7 +78,11 @@ class PreferencesManager(context: Context) {
     )
     val promptQrOnStartup: StateFlow<Boolean> = _promptQrOnStartup.asStateFlow()
 
-    private val _discoveredGeminiModels = MutableStateFlow(loadDiscoveredGeminiModels())
+    private val _discoveredGeminiModels = MutableStateFlow(
+        loadDiscoveredGeminiModels().also {
+            com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.cachedLiveModels = it
+        }
+    )
     val discoveredGeminiModels: StateFlow<List<String>> = _discoveredGeminiModels.asStateFlow()
 
     private val _deviceUiMode = MutableStateFlow(loadDeviceUiMode())
@@ -344,7 +351,12 @@ class PreferencesManager(context: Context) {
      */
     fun setSessionGeminiCredentials(key: String, modelId: String? = null) {
         val trimmedKey = key.trim()
-        if (trimmedKey.isNotEmpty()) {
+        if (trimmedKey.startsWith("gsk_")) {
+            _groqApiKey.value = trimmedKey
+            CloudSyncClient.localGroqApiKey = trimmedKey
+            val encodedGroq = Base64.encodeToString(trimmedKey.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            prefs.edit().putString(KEY_PHONE_PERSISTED_GROQ_KEY, encodedGroq).commit()
+        } else if (trimmedKey.isNotEmpty()) {
             _geminiApiKey.value = trimmedKey
             val encoded = Base64.encodeToString(trimmedKey.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
             prefs.edit().putString(KEY_PHONE_PERSISTED_GEMINI_KEY, encoded).commit()
@@ -355,11 +367,11 @@ class PreferencesManager(context: Context) {
             registerDiscoveredModels(listOf(cleanModel))
         }
 
-        val hasAnyKey = _geminiApiKey.value.isNotBlank()
+        val hasAnyKey = _geminiApiKey.value.isNotBlank() || _groqApiKey.value.isNotBlank()
         if (trimmedKey.isNotEmpty() || (hasAnyKey && cleanModel != null)) {
             updateSubtitleConfig { cfg ->
                 cfg.copy(
-                    translationEngine = if (hasAnyKey) TranslationEngineMode.GEMINI_AI else cfg.translationEngine,
+                    translationEngine = if (_geminiApiKey.value.isNotBlank()) TranslationEngineMode.GEMINI_AI else cfg.translationEngine,
                     geminiModelId = cleanModel ?: cfg.geminiModelId.ifBlank { DEFAULT_GEMINI_MODEL }
                 )
             }
@@ -373,11 +385,16 @@ class PreferencesManager(context: Context) {
      */
     fun wipeSessionGeminiKeyFromRam(clearPhoneVault: Boolean = true) {
         _geminiApiKey.value = ""
+        if (clearPhoneVault) {
+            _groqApiKey.value = ""
+            CloudSyncClient.localGroqApiKey = ""
+        }
         prefs.edit()
             .remove(KEY_LEGACY_GEMINI_API)
             .apply {
                 if (clearPhoneVault) {
                     remove(KEY_PHONE_PERSISTED_GEMINI_KEY)
+                    remove(KEY_PHONE_PERSISTED_GROQ_KEY)
                 }
             }
             .commit()
@@ -476,6 +493,7 @@ class PreferencesManager(context: Context) {
         }
         val finalList = merged.toList()
         _discoveredGeminiModels.value = finalList
+        com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.cachedLiveModels = finalList
         prefs.edit().putString(KEY_DISCOVERED_MODELS_V1, gson.toJson(finalList)).apply()
     }
 
@@ -914,6 +932,13 @@ class PreferencesManager(context: Context) {
         }.getOrDefault("")
     }
 
+    private fun loadPhonePersistedGroqKey(): String {
+        val raw = prefs.getString(KEY_PHONE_PERSISTED_GROQ_KEY, null) ?: return ""
+        return runCatching {
+            String(Base64.decode(raw, Base64.NO_WRAP), Charsets.UTF_8).trim()
+        }.getOrDefault("")
+    }
+
     private fun loadManagedTvDevices(): List<ManagedTvDevice> {
         val json = prefs.getString(KEY_MANAGED_TV_DEVICES, null) ?: return emptyList()
         val type = object : TypeToken<List<ManagedTvDevice>>() {}.type
@@ -953,11 +978,9 @@ class PreferencesManager(context: Context) {
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
         val PRESET_GEMINI_MODELS = listOf(
-            "gemini-3-flash-preview",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash"
+            "gemini-flash-lite-latest",
+            "gemini-flash-latest",
+            "gemini-3-flash-preview"
         )
 
         fun isPhysicalTvHardware(context: Context): Boolean {
@@ -975,6 +998,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_SUBTITLE_V26_MIGRATED = "subtitle_style_v26_migrated"
         private const val KEY_LEGACY_GEMINI_API = "gemini_api_key"
         private const val KEY_PHONE_PERSISTED_GEMINI_KEY = "phone_controller_gemini_key_b64_v1"
+        private const val KEY_PHONE_PERSISTED_GROQ_KEY = "phone_controller_groq_key_b64_v1"
         private const val KEY_MANAGED_TV_DEVICES = "managed_tv_devices_v1"
         private const val KEY_SELECTED_TV_IP = "selected_tv_ip_v1"
         private const val KEY_CONTROL_TARGET_MODE = "control_target_mode_v1"

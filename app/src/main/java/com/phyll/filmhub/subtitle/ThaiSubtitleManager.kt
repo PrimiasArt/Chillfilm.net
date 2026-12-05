@@ -204,7 +204,7 @@ class ThaiSubtitleManager(
     private var lastCloudSubtitleUploadMs: Long = 0L
 
     private fun hasAiAccess(geminiApiKey: String): Boolean =
-        geminiApiKey.isNotBlank() || CloudSyncClient.canUseServerAi()
+        geminiApiKey.isNotBlank() || CloudSyncClient.localGroqApiKey.length >= 15 || CloudSyncClient.canUseServerAi()
 
     private var preFlightJob: Job? = null
     private var translationJob: Job? = null
@@ -1028,44 +1028,12 @@ class ThaiSubtitleManager(
                                 windowDurationMs = slotDurMs,
                                 apiKey = cleanKey,
                                 modelId = cleanModel,
-                                preferTurboFlash = (candidateSlot <= viewerSlot + 1),
+                                preferTurboFlash = true,
                                 targetLangCode = targetLang.code,
                                 previousLines = prevContextLines
                             )
-                            var slotCues = slotRes.getOrNull()?.cues
-                            // Auto-recover empty or early-truncated 60s slots by splitting into two 30s halves!
-                            val stoppedTooEarly = slotCues != null && slotDurMs >= 42_000L && (
-                                slotCues.isEmpty() ||
-                                    ((slotCues.lastOrNull()?.endMs ?: 0L) - slotStartMs) < (slotDurMs * 35L / 100L)
-                                )
-                            if (stoppedTooEarly) {
-                                val hA = audioSubGenerator.generateThaiCuesForWindow(
-                                    cacheNamespace = cacheNamespace,
-                                    timeline = timeline,
-                                    windowStartMs = slotStartMs,
-                                    windowDurationMs = halfSprintMs,
-                                    apiKey = cleanKey,
-                                    modelId = cleanModel,
-                                    preferTurboFlash = true,
-                                    targetLangCode = targetLang.code,
-                                    previousLines = prevContextLines,
-                                    retrySensitive = true
-                                ).getOrNull()?.cues.orEmpty()
-                                val hB = audioSubGenerator.generateThaiCuesForWindow(
-                                    cacheNamespace = cacheNamespace,
-                                    timeline = timeline,
-                                    windowStartMs = slotStartMs + halfSprintMs,
-                                    windowDurationMs = (slotDurMs - halfSprintMs).coerceAtLeast(8_000L),
-                                    apiKey = cleanKey,
-                                    modelId = cleanModel,
-                                    preferTurboFlash = true,
-                                    targetLangCode = targetLang.code,
-                                    previousLines = collectPreviousContextLines(hA.ifEmpty { primaryThaiCues }, slotStartMs + halfSprintMs, 4),
-                                    retrySensitive = true
-                                ).getOrNull()?.cues.orEmpty()
-                                val combined = mergeCuesChronological(slotCues.orEmpty(), hA + hB, isAudioMode = true)
-                                if (combined.isNotEmpty()) slotCues = combined
-                            }
+                            val slotCues = slotRes.getOrNull()?.cues
+                            // Never auto re-bill battle/music/silent slots with two extra 30s calls!
                             if (slotCues != null) {
                                 completedSlots.add(candidateSlot)
                                 accumulatedCuesBySlot[candidateSlot] = slotCues

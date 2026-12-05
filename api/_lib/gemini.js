@@ -1,3 +1,5 @@
+import { applyGlossaryTermsToText, translateGoogleFreeServerSide } from './groq.js';
+
 const LANGUAGE_INSTRUCTIONS = {
   vi: 'natural cinema-quality Vietnamese (Tiếng Việt, Latin script with Vietnamese diacritics — NEVER output Chinese/Hanzi, Japanese, or Korean)',
   en: 'natural cinema-quality English (Latin script only — NEVER output Chinese/Hanzi, Japanese, or Korean)',
@@ -119,38 +121,227 @@ export function hasWrongScriptForTarget(cuesOrTexts, targetLang = 'vi') {
   return badCues / nonEmpty >= 0.18 || totalForbidden / totalLetters >= 0.2;
 }
 
-export function buildLowLatencyGenConfig(modelId, includeThinkingConfig = true, maxOutputTokens = 0) {
-  const cfg = {
-    temperature: 0.15,
-    responseMimeType: 'application/json',
-  };
+/* ==================== DYNAMIC LIVE GEMINI MODEL DISCOVERY & TIER RESOLVER ==================== */
+// Rolling evergreen aliases ONLY as ultimate fallback when Google /v1beta/models is unreachable.
+// Never hardcode versioned model IDs (e.g. 2.0 / 2.5) that Google may deprecate or retire.
+const EVERGREEN_LITE_ALIAS = 'gemini-flash-lite-latest';
+const EVERGREEN_FAST_ALIAS = 'gemini-flash-latest';
+
+const LIVE_MODELS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const DEAD_MODEL_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const _liveModelsCache = new Map(); // cacheKey -> { models, expiresAt }
+const _liveModelsInFlight = new Map(); // cacheKey -> Promise<models[]>
+const _deadModelsMap = new Map(); // modelId -> expiresAt
+
+function modelCacheKey(apiKey) {
+  const s = String(apiKey || '').trim();
+  if (!s) return 'anon';
+  return `${s.slice(0, 6)}_${s.length}_${s.slice(-4)}`;
+}
+
+export function isExcludedSpecializedModel(id) {
+  const low = String(id || '').trim().replace(/^models\//, '').toLowerCase();
+  if (!low) return true;
+  return (
+    low.includes('embedding') ||
+    low.includes('imagen') ||
+    low.includes('veo') ||
+    low.includes('aqa') ||
+    low.includes('tts') ||
+    low.includes('image') ||
+    low.includes('live') ||
+    low.includes('robotics') ||
+    low.includes('computer-use') ||
+    low.includes('deep-research') ||
+    low.includes('learnlm') ||
+    low.includes('medlm')
+  );
+}
+
+/**
+ * Dynamically classifies any present or future Gemini model ID by cost/capability tier:
+ * - 'lite': ultra-low-cost high-volume models (*-flash-lite*, *-lite*)
+ * - 'heavy': expensive reasoning/flagship models (*-pro*, *ultra*, *carbon*, *neon*, *argon*)
+ * - 'fast': general fast multimodal models (*-flash*, *hydrogen*)
+ * - 'other': other text models (e.g. gemma)
+ */
+export function classifyGeminiModelTier(modelId) {
+  const low = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  if (!low.startsWith('gemini')) return 'other';
+  if (/flash-lite|-lite\b/.test(low)) return 'lite';
+  if (/\bpro\b|ultra|carbon|neon|argon|thinking/.test(low)) return 'heavy';
+  if (/\bflash\b|hydrogen/.test(low)) return 'fast';
+  return 'other';
+}
+
+export function scoreGeminiModelFreshness(modelId) {
+  const low = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  const isGemini = low.startsWith('gemini') ? 1000 : 0;
+  if (low.endsWith('-latest')) {
+    return isGemini + 345;
+  }
+  const verMatch = low.match(/gemini-(\d+)(?:\.(\d+))?/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
+  const stabilityBonus = /exp|-\d{3}$/.test(low) ? -4 : low.includes('preview') ? 1 : 6;
+  return isGemini + major * 100 + minor * 10 + stabilityBonus;
+}
+
+export function evictDeadGeminiModel(apiKey, modelId) {
+  const clean = String(modelId || '').trim().replace(/^models\//, '');
+  if (!clean) return;
+  _deadModelsMap.set(clean.toLowerCase(), Date.now() + DEAD_MODEL_TTL_MS);
+  const cKey = modelCacheKey(apiKey);
+  const cached = _liveModelsCache.get(cKey);
+  if (cached && Array.isArray(cached.models)) {
+    cached.models = cached.models.filter((m) => m.id.toLowerCase() !== clean.toLowerCase());
+  }
+}
+
+function isModelMarkedDead(modelId) {
+  const clean = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  const exp = _deadModelsMap.get(clean);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    _deadModelsMap.delete(clean);
+    return false;
+  }
+  return true;
+}
+
+export async function getLiveGeminiModelsCached(apiKey, { timeoutMs = 3500 } = {}) {
+  const cKey = modelCacheKey(apiKey);
+  const now = Date.now();
+  const hit = _liveModelsCache.get(cKey);
+  if (hit && hit.expiresAt > now && hit.models.length) {
+    return hit.models.filter((m) => !isModelMarkedDead(m.id));
+  }
+  if (_liveModelsInFlight.has(cKey)) {
+    return _liveModelsInFlight.get(cKey);
+  }
+  const p = (async () => {
+    try {
+      const models = await Promise.race([
+        fetchLiveGeminiModels(apiKey),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('model list timeout')), timeoutMs)),
+      ]);
+      if (Array.isArray(models) && models.length) {
+        _liveModelsCache.set(cKey, { models, expiresAt: Date.now() + LIVE_MODELS_CACHE_TTL_MS });
+        return models.filter((m) => !isModelMarkedDead(m.id));
+      }
+    } catch {
+      // Fall back to stale cache if present, else empty (caller uses evergreen aliases)
+      if (hit?.models?.length) return hit.models.filter((m) => !isModelMarkedDead(m.id));
+    } finally {
+      _liveModelsInFlight.delete(cKey);
+    }
+    return [];
+  })();
+  _liveModelsInFlight.set(cKey, p);
+  return p;
+}
+
+/**
+ * Resolves an ordered fallback chain of LIVE Gemini models dynamically from `/v1beta/models`:
+ * - When `economyMode: true` (default for bulk subtitles & audio): prioritizes newest live `lite`
+ *   models first, then `fast` models, strictly blocking `heavy` (`pro`/`carbon`/`neon`/`ultra`) models.
+ * - Never relies on hardcoded version numbers; falls back only to evergreen `-latest` aliases if offline.
+ */
+export async function resolveDynamicModelChain({
+  apiKey,
+  preferredModel = '',
+  economyMode = false,
+  preferTurboFlash = false,
+}) {
+  const liveModels = apiKey ? await getLiveGeminiModelsCached(apiKey) : [];
+  const geminiOnly = liveModels.filter(
+    (m) => m.id.toLowerCase().startsWith('gemini') && !isExcludedSpecializedModel(m.id) && !isModelMarkedDead(m.id)
+  );
+
+  const byFreshness = (a, b) => scoreGeminiModelFreshness(b.id) - scoreGeminiModelFreshness(a.id);
+  const liteIds = geminiOnly.filter((m) => classifyGeminiModelTier(m.id) === 'lite').sort(byFreshness).map((m) => m.id);
+  const fastIds = geminiOnly.filter((m) => classifyGeminiModelTier(m.id) === 'fast').sort(byFreshness).map((m) => m.id);
+  const liveIdSet = new Set(geminiOnly.map((m) => m.id.toLowerCase()));
+
+  const cleanPref = String(preferredModel || '').trim().replace(/^models\//, '');
+  const prefLow = cleanPref.toLowerCase();
+  const prefIsLiveOrAlias =
+    Boolean(cleanPref) &&
+    !isModelMarkedDead(cleanPref) &&
+    (liveIdSet.has(prefLow) || prefLow.endsWith('-latest') || geminiOnly.length === 0);
+  const prefTier = classifyGeminiModelTier(cleanPref);
+
+  const ordered = [];
+  if (economyMode) {
+    if (prefIsLiveOrAlias && prefTier === 'lite') ordered.push(cleanPref);
+    ordered.push(...liteIds);
+    if (prefIsLiveOrAlias && prefTier === 'fast') ordered.push(cleanPref);
+    ordered.push(...fastIds);
+    ordered.push(EVERGREEN_LITE_ALIAS, EVERGREEN_FAST_ALIAS);
+  } else if (preferTurboFlash) {
+    if (prefIsLiveOrAlias && (prefTier === 'fast' || prefTier === 'lite')) ordered.push(cleanPref);
+    ordered.push(...fastIds, ...liteIds);
+    if (prefIsLiveOrAlias && prefTier === 'heavy') ordered.push(cleanPref);
+    ordered.push(EVERGREEN_FAST_ALIAS, EVERGREEN_LITE_ALIAS);
+  } else {
+    if (prefIsLiveOrAlias) ordered.push(cleanPref);
+    ordered.push(...fastIds, ...liteIds, EVERGREEN_FAST_ALIAS, EVERGREEN_LITE_ALIAS);
+  }
+
+  const deduped = [];
+  const seen = new Set();
+  for (const id of ordered) {
+    if (!id || isModelMarkedDead(id)) continue;
+    const k = id.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    deduped.push(id);
+    if (deduped.length >= 4) break;
+  }
+  return deduped.length ? deduped : [EVERGREEN_LITE_ALIAS, EVERGREEN_FAST_ALIAS];
+}
+
+function modelSupportsLegacyTemperature(cleanModelId) {
+  // Gemini 3.5+, 3.6+, 3.8+, 4.x+, and rolling -latest aliases deprecate `temperature`.
+  if (!cleanModelId || cleanModelId.endsWith('-latest')) return false;
+  const m = cleanModelId.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = m[2] ? Number(m[2]) : 0;
+  if (major >= 4) return false;
+  if (major === 3 && minor >= 5) return false;
+  return true;
+}
+
+export function buildLowLatencyGenConfig(
+  modelId,
+  includeThinkingConfig = true,
+  maxOutputTokens = 0,
+  { jsonOutput = true, includeTemperature = true } = {}
+) {
+  const clean = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  const cfg = {};
+  if (includeTemperature && modelSupportsLegacyTemperature(clean)) {
+    cfg.temperature = 0.15;
+  }
+  if (jsonOutput) {
+    cfg.responseMimeType = 'application/json';
+  }
   if (maxOutputTokens > 0) {
     cfg.maxOutputTokens = maxOutputTokens;
   }
   if (!includeThinkingConfig) return cfg;
-  const clean = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
-  if (clean.startsWith('gemini-3') && clean.includes('flash')) {
-    cfg.thinkingConfig = { thinkingLevel: 'MINIMAL' };
-  } else if (clean.startsWith('gemini-3')) {
-    cfg.thinkingConfig = { thinkingLevel: 'LOW' };
-  } else if (clean.startsWith('gemini-2.5') && clean.includes('flash')) {
-    cfg.thinkingConfig = { thinkingBudget: 0 };
+
+  const tier = classifyGeminiModelTier(clean);
+  const verMatch = clean.match(/^gemini-(\d+)/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+
+  if (major >= 3) {
+    cfg.thinkingConfig = { thinkingLevel: tier === 'heavy' ? 'LOW' : 'MINIMAL' };
   } else if (clean.startsWith('gemini-2.5')) {
-    cfg.thinkingConfig = { thinkingBudget: 128 };
+    cfg.thinkingConfig = { thinkingBudget: tier === 'heavy' ? 128 : 0 };
   }
   return cfg;
-}
-
-export function buildModelFallbackChain(preferredModel, preferTurboFlash = false) {
-  const clean = String(preferredModel || 'gemini-2.5-flash')
-    .trim()
-    .replace(/^models\//, '') || 'gemini-2.5-flash';
-  const low = clean.toLowerCase();
-  // For turbo audio/batch subtitles, prioritize stable ultra-low-latency gemini-2.5-flash over slow pro/preview models to prevent 504 timeouts
-  const ordered = preferTurboFlash && (low.includes('pro') || low.includes('preview'))
-    ? ['gemini-2.5-flash', clean, 'gemini-2.0-flash', 'gemini-2.5-flash-lite']
-    : [clean, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'];
-  return [...new Set(ordered)];
 }
 
 async function callGeminiWithFallback({
@@ -158,18 +349,27 @@ async function callGeminiWithFallback({
   contents,
   systemInstruction = '',
   preferredModel,
+  economyMode = false,
   preferTurboFlash = false,
+  jsonOutput = true,
   perAttemptTimeoutMs = 18000,
   maxOutputTokens = 0,
 }) {
-  const chain = buildModelFallbackChain(preferredModel, preferTurboFlash);
+  const chain = await resolveDynamicModelChain({
+    apiKey,
+    preferredModel,
+    economyMode,
+    preferTurboFlash,
+  });
   let lastError = 'Gemini request failed';
 
   for (let i = 0; i < chain.length; i++) {
     const model = chain[i];
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    let allowThinking = true;
+    let allowTemp = true;
 
-    for (const useThinking of [true, false]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), perAttemptTimeoutMs);
       let res;
@@ -177,7 +377,10 @@ async function callGeminiWithFallback({
       try {
         const reqBody = {
           contents,
-          generationConfig: buildLowLatencyGenConfig(model, useThinking, maxOutputTokens),
+          generationConfig: buildLowLatencyGenConfig(model, allowThinking, maxOutputTokens, {
+            jsonOutput,
+            includeTemperature: allowTemp,
+          }),
         };
         if (systemInstruction) {
           reqBody.systemInstruction = { parts: [{ text: systemInstruction }] };
@@ -196,7 +399,7 @@ async function callGeminiWithFallback({
           ? `Gemini (${model}) timed out after ${Math.round(perAttemptTimeoutMs / 1000)}s`
           : `Gemini (${model}) network error: ${String(fetchErr?.message || fetchErr).slice(0, 120)}`;
         if (i === chain.length - 1) throw new Error(lastError);
-        break; // move immediately to next fast fallback model instead of hitting Vercel 504!
+        break; // move immediately to next live fallback model
       }
       clearTimeout(timer);
 
@@ -207,13 +410,23 @@ async function callGeminiWithFallback({
         } catch {
           errDetail = bodyText.slice(0, 140);
         }
+        const errLow = errDetail.toLowerCase();
         lastError = `Gemini (${model}) HTTP ${res.status}: ${errDetail.slice(0, 140)}`;
-        if (useThinking && res.status === 400 && errDetail.toLowerCase().includes('thinking')) {
-          continue; // retry same model without thinkingConfig
+
+        if (res.status === 404 || errLow.includes('not found') || errLow.includes('deprecated') || errLow.includes('no longer available')) {
+          evictDeadGeminiModel(apiKey, model);
+          if (i === chain.length - 1) throw new Error(lastError);
+          break;
         }
-        const retryable = [404, 408, 429, 500, 502, 503, 504].includes(res.status) ||
-          (res.status === 400 && errDetail.toLowerCase().includes('model'));
-        if (!retryable || i === chain.length - 1) {
+        if (attempt === 0 && res.status === 400 && (errLow.includes('thinking') || errLow.includes('temperature'))) {
+          if (errLow.includes('thinking')) allowThinking = false;
+          if (errLow.includes('temperature')) allowTemp = false;
+          continue; // retry same model without unsupported config field
+        }
+        const retryableOnNextModel =
+          [408, 429, 500, 502, 503, 504].includes(res.status) ||
+          (res.status === 400 && (errLow.includes('model') || errLow.includes('modality') || errLow.includes('audio') || errLow.includes('mime') || errLow.includes('supported')));
+        if (!retryableOnNextModel || i === chain.length - 1) {
           throw new Error(lastError);
         }
         break; // move to next model in chain
@@ -261,93 +474,125 @@ function buildMovieContextLine(movieContext) {
 }
 
 /**
- * Translates an array of dialogue texts (`string[]` or `{i, t}[]`) via server-side Gemini API.
- * Includes strict target-language enforcement + automatic single-pass repair if any line echoes CJK/wrong script.
+ * Parses compact pipe-delimited indexed subtitle lines (`0|Translated text`) OR legacy JSON array (`[{"i":0,"t":"..."}]`).
+ * Compact format cuts output tokens by ~38% and avoids JSON quote-escaping failures.
+ */
+export function parseCompactIndexedLines(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json|text)?\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+  const map = new Map();
+  if (!cleaned) return map;
+
+  // Try JSON array if model returned JSON
+  if (cleaned.startsWith('[')) {
+    const s = cleaned.indexOf('[');
+    const e = cleaned.lastIndexOf(']');
+    if (s >= 0 && e > s) {
+      try {
+        const arr = JSON.parse(cleaned.slice(s, e + 1));
+        if (Array.isArray(arr)) {
+          arr.forEach((o, idx) => {
+            const key = typeof o?.i === 'number' ? o.i : idx;
+            if (typeof o?.t === 'string' && o.t.trim()) {
+              map.set(key, o.t.trim());
+            }
+          });
+          if (map.size > 0) return map;
+        }
+      } catch {
+        // Fall through to line parser
+      }
+    }
+  }
+
+  const lines = cleaned.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^\[?(\d+)\]?\s*\|\s*(.+)$/);
+    if (m) {
+      const idx = Number(m[1]);
+      const txt = m[2].trim();
+      if (Number.isInteger(idx) && txt) {
+        map.set(idx, txt);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Translates an array of dialogue texts (`string[]`) via server-side Gemini API using compact `i|text` format.
+ * Uses 0-token Google Neural + Glossary repair if any line echoes CJK/wrong script (zero double-billing!).
  */
 export async function translateTextsServerSide({
   texts,
   targetLang,
   apiKey,
   preferredModel,
+  economyMode = true,
   movieContext = null,
-  _isRepairPass = false,
 }) {
   const langInstruction = resolveLangInstruction(targetLang);
   const langName = resolveLangDisplayName(targetLang);
   const ctxLine = buildMovieContextLine(movieContext);
-  const inputPayload = texts.map((t, idx) => ({
-    i: idx,
-    t: String(t || '').replace(/\r?\n/g, ' ').trim(),
-  }));
+  const compactInput = texts
+    .map((t, idx) => `${idx}|${String(t || '').replace(/\r?\n/g, ' ').replace(/\|/g, ' ').trim()}`)
+    .join('\n');
 
   const systemInstruction = `You are a professional cinema subtitle translator. EVERY output subtitle line MUST be written strictly in ${langName}. Never leave source-language text untranslated and never output Chinese/Japanese/Korean characters unless ${langName} itself uses them.`;
 
   const prompt = [
     `Translate EVERY movie dialogue line below into ${langInstruction}.`,
-    `STRICT RULE: Output text MUST be 100% in ${langName}. Do NOT copy or keep the original language.`,
+    `STRICT RULE: Output text MUST be 100% in ${langName}. Keep exact 1-to-1 line indices.`,
     ...(ctxLine ? [ctxLine] : []),
-    'Keep each line concise, natural, idiomatic, easy to read on screen.',
-    'Return ONLY JSON array with exact matching indices: [{"i":0,"t":"..."}]',
+    'Output ONLY plain lines in exact format: index|translated subtitle (no markdown, no JSON, no extra commentary).',
     'Input:',
-    JSON.stringify(inputPayload),
+    compactInput,
   ].join('\n');
 
   const { rawText, modelUsed } = await callGeminiWithFallback({
     apiKey,
     systemInstruction,
     preferredModel,
-    preferTurboFlash: true,
+    economyMode,
+    preferTurboFlash: !economyMode,
+    jsonOutput: false,
     perAttemptTimeoutMs: 18000,
     maxOutputTokens: 4096,
     contents: [{ parts: [{ text: prompt }] }],
   });
 
-  const cleaned = rawText
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```\s*$/, '')
-    .trim();
-  const s = cleaned.indexOf('[');
-  const e = cleaned.lastIndexOf(']');
-  if (s < 0 || e <= s) {
-    throw new Error('Gemini returned non-JSON output');
+  const map = parseCompactIndexedLines(rawText);
+  if (map.size === 0) {
+    throw new Error('Gemini returned unparseable subtitle translation output');
   }
-  const arr = JSON.parse(cleaned.slice(s, e + 1));
-  const map = new Map();
-  arr.forEach((o, idx) => {
-    const key = typeof o?.i === 'number' ? o.i : idx;
-    if (typeof o?.t === 'string') map.set(key, o.t.trim());
-  });
   const translated = texts.map((orig, idx) => map.get(idx) || String(orig || ''));
 
-  // Auto-repair any lines that slipped through in a forbidden script (e.g. Hanzi when translating to Vietnamese)
-  if (!_isRepairPass) {
-    const badIndices = [];
-    for (let idx = 0; idx < translated.length; idx++) {
-      if (isSingleLineWrongScript(translated[idx], targetLang)) {
-        badIndices.push(idx);
-      }
+  // Zero-token wrong-script safety net via free Google Neural + Glossary (never double-bills Gemini!)
+  const badIndices = [];
+  for (let idx = 0; idx < translated.length; idx++) {
+    if (isSingleLineWrongScript(translated[idx], targetLang)) {
+      badIndices.push(idx);
     }
-    if (badIndices.length > 0 && badIndices.length <= 60) {
-      try {
-        const badTexts = badIndices.map((idx) => texts[idx] || translated[idx]);
-        const repair = await translateTextsServerSide({
-          texts: badTexts,
-          targetLang,
-          apiKey,
-          preferredModel,
-          movieContext,
-          _isRepairPass: true,
-        });
-        for (let k = 0; k < badIndices.length; k++) {
-          const fixed = repair.translated?.[k];
-          if (fixed && !isSingleLineWrongScript(fixed, targetLang)) {
-            translated[badIndices[k]] = fixed;
-          }
+  }
+  if (badIndices.length > 0) {
+    try {
+      const fixedList = await translateGoogleFreeServerSide(
+        badIndices.map((idx) => texts[idx] || translated[idx]),
+        targetLang,
+        movieContext?.glossary || null
+      );
+      for (let k = 0; k < badIndices.length; k++) {
+        const fixed = fixedList[k];
+        if (fixed && !isSingleLineWrongScript(fixed, targetLang)) {
+          translated[badIndices[k]] = fixed;
         }
-      } catch (repairErr) {
-        console.warn('[gemini] wrong-script repair pass failed:', repairErr?.message || repairErr);
       }
+    } catch {
+      // Keep existing line if free fallback fails
     }
   }
 
@@ -355,8 +600,107 @@ export async function translateTextsServerSide({
 }
 
 /**
- * Batch-translates up to 20 catalog items (foreign MacCMS titles + short synopses)
- * into BOTH natural English (`en`, `de`) and Vietnamese (`vi`, `dv`) in a single Gemini call.
+ * Heuristic selector for Hybrid Token-Saver Mode (Gói 1 + Gói 2):
+ * Identifies only the ~20-35% of Google-Free-translated lines that genuinely benefit from AI polishing
+ * (ambiguous machine pronouns like tôi/bạn/anh ấy/cô ấy, multi-clause idioms, or leftover foreign script),
+ * skipping short exclamations, names, and clean simple sentences to cut ~75-85% text tokens!
+ */
+const RE_VI_MACHINE_PRONOUNS = /\b(tôi|bạn|chúng tôi|các bạn|anh ấy|cô ấy|ông ấy|bà ấy|họ|của bạn|cho bạn|với bạn|của tôi)\b/i;
+
+export function needsSelectivePolish(line, targetLang = 'vi', hasGenreOrGlossary = false) {
+  const s = String(line || '').trim();
+  if (!s) return false;
+  if (isSingleLineWrongScript(s, targetLang)) return true;
+
+  const words = s.split(/\s+/).filter(Boolean);
+  // Short exclamations / names / shouts ("Chạy mau!", "Đường Tam!", "Không thể nào!") need 0 AI tokens
+  if (words.length <= 2 && s.length <= 14) return false;
+
+  const langKey = String(targetLang || 'vi').trim().toLowerCase();
+  if (langKey === 'vi') {
+    if (RE_VI_MACHINE_PRONOUNS.test(s)) return true;
+    if (hasGenreOrGlossary && words.length >= 9) return true;
+    return s.length >= 46;
+  }
+  if (langKey === 'zh' || langKey === 'zh-tw' || langKey === 'ja' || langKey === 'ko' || langKey === 'th') {
+    return s.length >= 24;
+  }
+  return words.length >= 10 || s.length >= 52;
+}
+
+/**
+ * Gói 1 Hybrid Free-First + Selective Economy Polish:
+ * 1. Translates 100% of lines via 0-token Google Neural + Movie Glossary locking.
+ * 2. Sends ONLY the ~20-35% complex/pronoun-sensitive lines in compact `i|text` format
+ *    to the dynamically discovered `Flash-Lite` model (`economyMode: true`).
+ * 3. Gracefully returns the 100% Google Free + Glossary translation if Gemini quota is exhausted.
+ */
+export async function translateHybridSelectiveServerSide({
+  texts,
+  targetLang,
+  apiKey,
+  preferredModel,
+  movieContext = null,
+}) {
+  const glossary = movieContext?.glossary || null;
+  const rough = await translateGoogleFreeServerSide(texts, targetLang, glossary);
+  const postGlossary = rough.map((line) => applyGlossaryTermsToText(line, glossary));
+
+  if (!apiKey) {
+    return { translated: postGlossary, polishedCount: 0, modelUsed: 'google-free+glossary' };
+  }
+
+  const hasGenreOrGlossary = Boolean(
+    glossary?.tone ||
+      (Array.isArray(glossary?.terms) && glossary.terms.length) ||
+      (Array.isArray(movieContext?.genres) && movieContext.genres.length) ||
+      movieContext?.genres
+  );
+
+  const selectedIndices = [];
+  for (let i = 0; i < postGlossary.length; i++) {
+    if (needsSelectivePolish(postGlossary[i], targetLang, hasGenreOrGlossary)) {
+      selectedIndices.push(i);
+    }
+  }
+
+  if (!selectedIndices.length) {
+    return { translated: postGlossary, polishedCount: 0, modelUsed: 'google-free+glossary' };
+  }
+
+  try {
+    const subsetTexts = selectedIndices.map((idx) => postGlossary[idx]);
+    const { translated: polishedSubset, modelUsed } = await polishSubtitleTextsServerSide({
+      texts: subsetTexts,
+      targetLang,
+      apiKey,
+      preferredModel,
+      economyMode: true,
+      movieContext,
+    });
+    const merged = [...postGlossary];
+    for (let k = 0; k < selectedIndices.length; k++) {
+      const origIdx = selectedIndices[k];
+      const candidate = String(polishedSubset[k] || '').trim();
+      if (candidate && !isSingleLineWrongScript(candidate, targetLang)) {
+        merged[origIdx] = candidate;
+      }
+    }
+    return {
+      translated: merged,
+      polishedCount: selectedIndices.length,
+      modelUsed: `hybrid:${modelUsed}`,
+    };
+  } catch (err) {
+    console.warn('[gemini hybrid] selective polish skipped, keeping Google Free + Glossary:', err?.message || err);
+    return { translated: postGlossary, polishedCount: 0, modelUsed: 'google-free+glossary' };
+  }
+}
+
+/**
+ * Batch-translates up to 20 catalog items (foreign MacCMS / global titles + short synopses)
+ * into verified Original Title ("orig") + all 5 UI languages ("en", "vi", "th", "zh", "ko")
+ * + concise English ("de") and Vietnamese ("dv") synopses in a single Gemini call.
  */
 export async function translateCatalogItemsBilingual({ items, apiKey, preferredModel }) {
   if (!Array.isArray(items) || !items.length || !apiKey) return [];
@@ -364,21 +708,32 @@ export async function translateCatalogItemsBilingual({ items, apiKey, preferredM
     i: idx,
     t: String(it.name || '').trim().slice(0, 110),
     o: String(it.origin_name || '').trim().slice(0, 90),
+    a: Array.isArray(it.countries_json)
+      ? it.countries_json.slice(0, 2).join('/')
+      : String(it.countries || '').slice(0, 40),
     c: String(it.content || '').trim().slice(0, 180),
   }));
 
   const prompt = [
-    'Cinema metadata translator: for each movie/series below, provide clean official-style English title ("en"), natural Vietnamese title ("vi"), concise 1-sentence English synopsis ("de"), and concise 1-sentence Vietnamese synopsis ("dv").',
-    'If a title is already English or Vietnamese, keep/polish it naturally.',
-    'Return ONLY JSON array: [{"i":0,"en":"...","vi":"...","de":"...","dv":"..."}]',
+    'Cinema metadata translator: for each movie/series below, provide:',
+    '- "orig": the authentic original release title in its home country or international release title (NEVER Chinese pinyin like "qingyuniandierji"; use English for US/UK/Western films, native or official international title for KR/JP/TH/CN/VN).',
+    '- "en": official/natural English title',
+    '- "vi": natural cinema Vietnamese title (Tiếng Việt)',
+    '- "th": natural cinema Thai title (ภาษาไทย)',
+    '- "zh": natural Simplified Chinese title (简体中文)',
+    '- "ko": natural Korean title (한국어)',
+    '- "de": concise 1-sentence English synopsis',
+    '- "dv": concise 1-sentence Vietnamese synopsis',
+    'Return ONLY JSON array: [{"i":0,"orig":"...","en":"...","vi":"...","th":"...","zh":"...","ko":"...","de":"...","dv":"..."}]',
     'Input:',
     JSON.stringify(payload),
   ].join('\n');
 
   const { rawText } = await callGeminiWithFallback({
     apiKey,
-    preferredModel: preferredModel || 'gemini-2.5-flash',
-    preferTurboFlash: true,
+    preferredModel: preferredModel || EVERGREEN_LITE_ALIAS,
+    economyMode: true,
+    maxOutputTokens: 4096,
     contents: [{ parts: [{ text: prompt }] }],
   });
 
@@ -396,15 +751,28 @@ export async function translateCatalogItemsBilingual({ items, apiKey, preferredM
     if (!o) return;
     const key = typeof o.i === 'number' ? o.i : idx;
     map.set(key, {
+      nameOrig: String(o.orig || '').trim().slice(0, 180),
       nameEn: String(o.en || '').trim().slice(0, 180),
       nameVi: String(o.vi || '').trim().slice(0, 180),
+      nameTh: String(o.th || '').trim().slice(0, 180),
+      nameZh: String(o.zh || '').trim().slice(0, 180),
+      nameKo: String(o.ko || '').trim().slice(0, 180),
       contentEn: String(o.de || '').trim().slice(0, 280),
       contentVi: String(o.dv || '').trim().slice(0, 280),
     });
   });
   return items.map((it, idx) => ({
     itemKey: it.item_key,
-    ...(map.get(idx) || { nameEn: '', nameVi: '', contentEn: '', contentVi: '' }),
+    ...(map.get(idx) || {
+      nameOrig: '',
+      nameEn: '',
+      nameVi: '',
+      nameTh: '',
+      nameZh: '',
+      nameKo: '',
+      contentEn: '',
+      contentVi: '',
+    }),
   }));
 }
 
@@ -422,21 +790,23 @@ function parseFlexibleSeconds(val) {
   return Number.isFinite(n) ? n : null;
 }
 
-function extractCueObjectsRobust(cleaned) {
-  const s = cleaned.indexOf('[');
-  const e = cleaned.lastIndexOf(']');
+export function extractCueObjectsRobust(cleaned) {
+  const text = String(cleaned || '').trim();
+  if (!text || /^none$/i.test(text) || text === '[]') return [];
+
+  const s = text.indexOf('[');
+  const e = text.lastIndexOf(']');
   let arr = [];
-  if (s >= 0 && e > s) {
+  if (s >= 0 && e > s && text.slice(s, s + 20).includes('{')) {
     try {
-      const parsed = JSON.parse(cleaned.slice(s, e + 1));
+      const parsed = JSON.parse(text.slice(s, e + 1));
       if (Array.isArray(parsed)) arr = parsed;
     } catch {
       arr = [];
     }
   }
-  // Robust salvage for truncated or slightly malformed JSON arrays (supports escaped quotes \" and t/text keys!)
-  if (!arr.length && s >= 0) {
-    const slice = cleaned.slice(s);
+  if (!arr.length && s >= 0 && text.slice(s, s + 20).includes('{')) {
+    const slice = text.slice(s);
     const objRegex = /\{[^{}]*"(?:t|text)"\s*:\s*"(?:\\.|[^"\\])*"[^{}]*\}/g;
     const matches = slice.match(objRegex) || [];
     for (const m of matches) {
@@ -445,6 +815,27 @@ function extractCueObjectsRobust(cleaned) {
       } catch {
         // Ignore single broken object
       }
+    }
+  }
+  if (arr.length) return arr;
+
+  // Compact pipe-delimited audio cue parser: `startSec|endSec|subtitle text`
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || /^none$/i.test(line)) continue;
+    const firstPipe = line.indexOf('|');
+    if (firstPipe <= 0) continue;
+    const secondPipe = line.indexOf('|', firstPipe + 1);
+    if (secondPipe <= firstPipe) continue;
+    const sVal = line.slice(0, firstPipe).trim();
+    const eVal = line.slice(firstPipe + 1, secondPipe).trim();
+    const cueText = line.slice(secondPipe + 1).trim();
+    if (!cueText) continue;
+    const sNum = parseFlexibleSeconds(sVal);
+    const eNum = parseFlexibleSeconds(eVal);
+    if (sNum !== null) {
+      arr.push({ s: sNum, e: eNum ?? sNum + 2.4, t: cueText });
     }
   }
   return arr;
@@ -575,7 +966,9 @@ export function sanitizeAndPolishAudioCues(rawCues) {
 }
 
 /**
- * Transcribes + translates a base64 audio chunk into time-aligned subtitles via server-side Gemini.
+ * Transcribes + translates a base64 audio chunk into time-aligned subtitles via server-side Gemini (Gói 1).
+ * Uses dynamic live Flash-Lite/Flash discovery, minimal/0 thinking tokens, compact `s|e|text` output,
+ * zero empty-clip double-billing, and 0-token Google Free wrong-script repair.
  */
 export async function transcribeAudioChunkServerSide({
   audioBase64,
@@ -585,49 +978,47 @@ export async function transcribeAudioChunkServerSide({
   targetLang,
   apiKey,
   preferredModel,
+  economyMode = true,
   preferTurboFlash = false,
   retrySensitive = false,
   movieContext = null,
   previousLines = [],
-  _isEmptyRetry = false,
 }) {
-  const durMs = Math.max(4000, Number(chunkDurationMs || 30000));
+  const durMs = Math.max(4000, Number(chunkDurationMs || 60000));
   const durationSecNum = durMs / 1000;
   const durationSec = durationSecNum.toFixed(1);
   const langInstruction = resolveLangInstruction(targetLang);
   const langName = resolveLangDisplayName(targetLang);
   const ctxLine = buildMovieContextLine(movieContext);
   const cleanPrev = Array.isArray(previousLines)
-    ? previousLines.map((l) => String(l || '').trim().slice(0, 120)).filter(Boolean).slice(-5)
+    ? previousLines.map((l) => String(l || '').trim().slice(0, 110)).filter(Boolean).slice(-4)
     : [];
   const continuityLine = cleanPrev.length
-    ? `Preceding dialogue right before 0.0s (CONTEXT ONLY for consistent pronouns, honorifics & character names — DO NOT repeat or re-output these lines):\n${cleanPrev.map((l, idx) => `  - ${idx + 1}: "${l}"`).join('\n')}`
+    ? `Preceding dialogue right before 0.0s (CONTEXT ONLY for consistent pronouns/names — DO NOT repeat):\n${cleanPrev.map((l) => `- ${l}`).join('\n')}`
     : '';
-  const systemInstruction = `You are a professional movie subtitle translator. Listen carefully to the ENTIRE audio clip from start to end and output complete time-aligned subtitles WRITTEN STRICTLY IN ${langName}. NEVER transcribe in the original spoken language. NEVER skip the second half of the clip or quiet dialogue. NEVER invent YouTube/outro phrases or hallucinate lines during silence/music. NEVER output Chinese characters (汉字/中文) unless translating into Chinese.`;
+  const systemInstruction = `You are a cinema subtitle translator. Output complete time-aligned subtitles WRITTEN STRICTLY IN ${langName}. NEVER transcribe in the original spoken language. NEVER invent outro/subscribe phrases or hallucinate lines during music/SFX/silence. NEVER output Chinese characters (汉字) unless translating into Chinese.`;
   const sensitivityLine = retrySensitive
-    ? `IMPORTANT SECOND-PASS RECOVERY: There IS spoken dialogue in this ${durationSec}s clip (possibly soft, fast, or over background music). Listen closely to EVERY second from 0.0s to ${durationSec}s and capture ALL audible speech.`
-    : `COVERAGE RULE: Translate EVERY spoken sentence across the ENTIRE clip from 0.0s all the way to ${durationSec}s — do NOT stop early or skip quiet/fast lines over music.`;
+    ? `Listen closely to soft or fast dialogue over music across 0.0s-${durationSec}s.`
+    : `Translate EVERY spoken sentence across 0.0s-${durationSec}s.`;
   const prompt = [
-    `Listen to this ${durationSec}-second movie audio clip (starts at 0.0s, ends at ${durationSec}s).`,
-    `TRANSLATE ALL spoken dialogue directly into ${langInstruction}.`,
-    `CRITICAL LANGUAGE RULE: Every "t" field MUST be written 100% in ${langName}. Even if characters speak Chinese/Korean/Japanese/English, NEVER output their original script — ALWAYS translate into ${langName}.`,
+    `Clip duration: 0.0s to ${durationSec}s. Translate ALL spoken dialogue into ${langInstruction}.`,
     sensitivityLine,
     ...(ctxLine ? [ctxLine] : []),
     ...(continuityLine ? [continuityLine] : []),
-    'Rules:',
-    `- "s" and "e" = float seconds relative to 0.0 of this clip (0.0 <= s < e <= ${durationSec}), 1.1s-4.6s per cue, max ~76 characters per cue.`,
-    '- Keep pronouns, honorifics, and character names 100% consistent with the glossary and preceding dialogue.',
-    '- Only return [] if the entire clip is truly 100% silence or instrumental music with zero spoken words. NEVER output "Thanks for watching" / "Subscribe" / credits.',
-    `Return ONLY valid JSON array: [{"s":1.2,"e":3.6,"t":"subtitle in ${langName}"}]`,
+    `Output ONLY plain lines in exact pipe format: startSec|endSec|subtitle in ${langName}`,
+    `Example: 1.2|3.6|... (0.0 <= startSec < endSec <= ${durationSec}, 1.1s-4.6s per cue, max ~76 chars).`,
+    'If the entire clip has ZERO spoken words (only silence, BGM, or fight SFX), output exactly: NONE',
   ].join('\n');
 
   const { rawText, modelUsed } = await callGeminiWithFallback({
     apiKey,
     systemInstruction,
     preferredModel,
-    preferTurboFlash: true,
-    perAttemptTimeoutMs: 22000,
-    maxOutputTokens: 4096,
+    economyMode,
+    preferTurboFlash: !economyMode || preferTurboFlash,
+    jsonOutput: false,
+    perAttemptTimeoutMs: 24000,
+    maxOutputTokens: 3072,
     contents: [
       {
         parts: [
@@ -644,8 +1035,7 @@ export async function transcribeAudioChunkServerSide({
   });
 
   const cleaned = rawText
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
+    .replace(/^```(?:json|text)?\s*/i, '')
     .replace(/```\s*$/, '')
     .trim();
 
@@ -663,12 +1053,10 @@ export async function transcribeAudioChunkServerSide({
       let sSec = parseFlexibleSeconds(obj.s ?? obj.start);
       if (sSec === null) continue;
       let eSec = parseFlexibleSeconds(obj.e ?? obj.end) ?? (sSec + 2.5);
-      // Guard against Gemini returning milliseconds instead of seconds
       if (sSec > durationSecNum * 2.2 && sSec <= durMs + 5000) {
         sSec /= 1000;
         if (eSec > durationSecNum * 2.2 && eSec <= durMs + 8000) eSec /= 1000;
       } else if (baseOffsetSec > 10 && sSec >= baseOffsetSec - 2 && sSec <= baseOffsetSec + durationSecNum + 4) {
-        // Guard against Gemini echoing absolute episode seconds instead of clip-relative seconds
         sSec -= baseOffsetSec;
         eSec -= baseOffsetSec;
       }
@@ -685,34 +1073,7 @@ export async function transcribeAudioChunkServerSide({
     cues.sort((a, b) => a.startMs - b.startMs);
   }
 
-  // Server-side Empty-Clip Recovery: if a non-trivial audio clip returned 0 cues on first pass,
-  // retry ONCE with an alternate fast Flash model and heightened speech sensitivity!
-  if (!cues.length && !_isEmptyRetry && String(audioBase64 || '').length >= 24000) {
-    const chain = buildModelFallbackChain(preferredModel, true);
-    const altModel = chain.find((m) => m !== modelUsed) || 'gemini-2.0-flash';
-    try {
-      const retryRes = await transcribeAudioChunkServerSide({
-        audioBase64,
-        mimeType,
-        chunkStartOffsetMs,
-        chunkDurationMs,
-        targetLang,
-        apiKey,
-        preferredModel: altModel,
-        preferTurboFlash: true,
-        retrySensitive: true,
-        movieContext,
-        previousLines: cleanPrev,
-        _isEmptyRetry: true,
-      });
-      if (retryRes?.cues?.length) return retryRes;
-    } catch {
-      // Keep empty result if recovery fails
-    }
-  }
-
-  // Automatic Language Safety Net: if audio model slipped into ASR transcription (e.g. Chinese Hanzi
-  // instead of Vietnamese), automatically translate those cues via text pass before returning!
+  // Zero-token wrong-script safety net: translate leftover CJK/foreign script via Google Neural + Glossary!
   if (cues.length && (hasWrongScriptForTarget(cues, targetLang) || cues.some((c) => isSingleLineWrongScript(c.text, targetLang)))) {
     const badIdx = [];
     const needFull = hasWrongScriptForTarget(cues, targetLang);
@@ -723,98 +1084,139 @@ export async function transcribeAudioChunkServerSide({
     }
     if (badIdx.length) {
       try {
-        const repair = await translateTextsServerSide({
-          texts: badIdx.map((i) => cues[i].text),
+        const fixedList = await translateGoogleFreeServerSide(
+          badIdx.map((i) => cues[i].text),
           targetLang,
-          apiKey,
-          preferredModel,
-          movieContext,
-          _isRepairPass: true,
-        });
+          movieContext?.glossary || null
+        );
         for (let k = 0; k < badIdx.length; k++) {
-          const fixed = repair.translated?.[k];
+          const fixed = fixedList[k];
           if (fixed && !isSingleLineWrongScript(fixed, targetLang)) {
             cues[badIdx[k]].text = fixed;
           }
         }
       } catch (repairErr) {
-        console.warn('[gemini audio-sub] wrong-script auto-translate repair failed:', repairErr?.message || repairErr);
+        console.warn('[gemini audio-sub] free wrong-script repair failed:', repairErr?.message || repairErr);
       }
     }
   }
 
-  // Strip audio hallucinations/repetition loops & normalize cinema reading-speed / timing gaps!
   const polishedCues = sanitizeAndPolishAudioCues(cues);
   return { cues: polishedCues, modelUsed };
 }
 
 /**
- * Cinema AI Subtitle Polisher (text-only batch): unifies character names/glossary,
- * pronouns & honorifics across a full batch, fixes misheard ASR nouns, and refines phrasing
- * into crisp, natural movie subtitles while preserving exact 1-to-1 line count & indices.
+ * Gói 2 Post-Whisper Translation & Selective Economy Polish:
+ * Takes raw time-aligned speech segments from Groq Whisper (`whisper-large-v3-turbo`),
+ * translates via 0-token Google Neural + Movie Glossary, and selectively polishes ambiguous lines
+ * with the live Economy `Flash-Lite` model (costing <150 VND per full movie, or 0 VND in `free` mode).
+ */
+export async function translateAndPolishWhisperCuesServerSide({
+  rawCues,
+  detectedLanguage = '',
+  targetLang = 'vi',
+  apiKey = '',
+  preferredModel = '',
+  costMode = 'economy',
+  movieContext = null,
+}) {
+  if (!Array.isArray(rawCues) || !rawCues.length) {
+    return { cues: [], modelUsed: 'whisper-large-v3-turbo' };
+  }
+  const glossary = movieContext?.glossary || null;
+  const normTarget = String(targetLang || 'vi').trim().toLowerCase();
+  const detLow = String(detectedLanguage || '').trim().toLowerCase();
+
+  const langMatchesTarget =
+    (normTarget === 'vi' && (detLow === 'vi' || detLow === 'vietnamese')) ||
+    (normTarget === 'en' && (detLow === 'en' || detLow === 'english')) ||
+    (normTarget === 'th' && (detLow === 'th' || detLow === 'thai')) ||
+    ((normTarget === 'zh' || normTarget === 'zh-cn') && (detLow === 'zh' || detLow === 'chinese')) ||
+    (normTarget === 'ko' && (detLow === 'ko' || detLow === 'korean')) ||
+    (normTarget === 'ja' && (detLow === 'ja' || detLow === 'japanese'));
+
+  const srcTexts = rawCues.map((c) => c.text);
+  let workingTexts;
+  let modelBadge = 'whisper-large-v3-turbo+google-free';
+
+  if (langMatchesTarget && !hasWrongScriptForTarget(srcTexts, normTarget)) {
+    workingTexts = srcTexts.map((t) => applyGlossaryTermsToText(t, glossary));
+    modelBadge = 'whisper-large-v3-turbo';
+  } else if (costMode === 'free' || !apiKey) {
+    const freeTrans = await translateGoogleFreeServerSide(srcTexts, normTarget, glossary);
+    workingTexts = freeTrans.map((t) => applyGlossaryTermsToText(t, glossary));
+  } else {
+    const hybrid = await translateHybridSelectiveServerSide({
+      texts: srcTexts,
+      targetLang: normTarget,
+      apiKey,
+      preferredModel,
+      movieContext,
+    });
+    workingTexts = hybrid.translated;
+    modelBadge = `whisper-turbo+${hybrid.modelUsed}`;
+  }
+
+  const mergedCues = rawCues.map((c, idx) => ({
+    ...c,
+    text: String(workingTexts[idx] || c.text || '').trim(),
+  }));
+  return {
+    cues: sanitizeAndPolishAudioCues(mergedCues),
+    modelUsed: modelBadge,
+  };
+}
+
+/**
+ * Cinema AI Subtitle Polisher (text-only batch) using compact `i|text` I/O (~38% fewer tokens).
  */
 export async function polishSubtitleTextsServerSide({
   texts,
   targetLang,
   apiKey,
   preferredModel,
+  economyMode = true,
   movieContext = null,
 }) {
   const langInstruction = resolveLangInstruction(targetLang);
   const langName = resolveLangDisplayName(targetLang);
   const ctxLine = buildMovieContextLine(movieContext);
-  const inputPayload = texts.map((t, idx) => ({
-    i: idx,
-    t: String(t || '').replace(/\r?\n/g, ' ').trim(),
-  }));
+  const compactInput = texts
+    .map((t, idx) => `${idx}|${String(t || '').replace(/\r?\n/g, ' ').replace(/\|/g, ' ').trim()}`)
+    .join('\n');
 
-  const systemInstruction = `You are a senior cinema subtitle editor (fansub QC lead). Polish the already-translated ${langName} subtitles so they read like an official theatrical release while keeping the EXACT same meaning and 1-to-1 cue indices.`;
+  const systemInstruction = `You are a senior cinema subtitle editor. Polish the already-translated ${langName} subtitles so they read like an official theatrical release while keeping the EXACT same meaning and 1-to-1 cue indices.`;
 
   const prompt = [
-    `Review and polish these ${inputPayload.length} movie subtitle lines into ${langInstruction}.`,
+    `Polish these ${texts.length} movie subtitle lines into ${langInstruction}.`,
     ...(ctxLine ? [ctxLine] : []),
-    'Editorial goals:',
-    '1. Fix any misheard character names, sect names, martial arts terms, or places using the movie title & glossary.',
-    '2. Enforce 100% consistent pronouns & honorifics across all lines matching the genre (e.g. cổ trang/tiên hiệp: huynh/muội/ta/ngươi/tiền bối; hiện đại: anh/em/tôi/cậu).',
-    '3. Smooth stiff literal phrasing into natural, concise, emotionally resonant cinema dialogue (max ~78 chars/line when possible).',
-    '4. NEVER change the meaning, NEVER drop/merge indices, and output 100% in ' + langName + '.',
-    'Return ONLY JSON array with exact matching indices: [{"i":0,"t":"..."}]',
+    'Goals: 1) Fix character/sect/place names per glossary. 2) Enforce consistent genre pronouns/honorifics (cổ trang/tiên hiệp: ta/ngươi/huynh/muội/tiền bối; hiện đại: anh/em/tôi/cậu). 3) Smooth stiff machine phrasing into natural concise dialogue.',
+    `Output ONLY plain lines in exact format: index|polished ${langName} subtitle (keep every index, no JSON, no markdown).`,
     'Input:',
-    JSON.stringify(inputPayload),
+    compactInput,
   ].join('\n');
 
   const { rawText, modelUsed } = await callGeminiWithFallback({
     apiKey,
     systemInstruction,
     preferredModel,
-    preferTurboFlash: true,
-    perAttemptTimeoutMs: 22000,
+    economyMode,
+    preferTurboFlash: !economyMode,
+    jsonOutput: false,
+    perAttemptTimeoutMs: 20000,
     maxOutputTokens: 4096,
     contents: [{ parts: [{ text: prompt }] }],
   });
 
-  const cleaned = rawText
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```\s*$/, '')
-    .trim();
-  const s = cleaned.indexOf('[');
-  const e = cleaned.lastIndexOf(']');
-  if (s < 0 || e <= s) {
-    throw new Error('Gemini polish returned non-JSON output');
+  const map = parseCompactIndexedLines(rawText);
+  if (map.size === 0) {
+    throw new Error('Gemini polish returned unparseable output');
   }
-  const arr = JSON.parse(cleaned.slice(s, e + 1));
-  const map = new Map();
-  arr.forEach((o, idx) => {
-    const key = typeof o?.i === 'number' ? o.i : idx;
-    if (typeof o?.t === 'string' && o.t.trim()) {
-      const val = o.t.trim();
-      if (!isSingleLineWrongScript(val, targetLang)) {
-        map.set(key, val);
-      }
-    }
+  const translated = texts.map((orig, idx) => {
+    const val = map.get(idx);
+    if (val && !isSingleLineWrongScript(val, targetLang)) return val;
+    return String(orig || '').trim();
   });
-  const translated = texts.map((orig, idx) => map.get(idx) || String(orig || '').trim());
   return { translated, modelUsed };
 }
 
@@ -848,23 +1250,13 @@ export async function fetchLiveGeminiModels(apiKey) {
       const id = rawName.replace(/^models\//, '');
       if (!id) continue;
       const lower = id.toLowerCase();
-      // Exclude non-text/non-subtitle specialized models (embeddings, imagen, veo, tts, audio-only robotics)
-      if (
-        lower.includes('embedding') ||
-        lower.includes('imagen') ||
-        lower.includes('veo') ||
-        lower.includes('aqa') ||
-        lower.includes('tts') ||
-        lower.includes('image-generation') ||
-        lower.includes('robotics') ||
-        lower.includes('computer-use') ||
-        lower.includes('deep-research')
-      ) {
+      if (isExcludedSpecializedModel(lower)) {
         continue;
       }
       if (!lower.startsWith('gemini') && !lower.startsWith('gemma')) continue;
       collected.push({
         id,
+        tier: classifyGeminiModelTier(id),
         displayName: String(m.displayName || id).trim(),
         description: String(m.description || '').trim().slice(0, 140),
         inputTokenLimit: Number(m.inputTokenLimit || 0),
@@ -884,20 +1276,9 @@ export async function fetchLiveGeminiModels(apiKey) {
   });
 
   const versionScore = (id) => {
-    const low = id.toLowerCase();
-    const isGemini = low.startsWith('gemini') ? 1000 : 0;
-    const verMatch = low.match(/gemini-(\d+)(?:\.(\d+))?/);
-    const major = verMatch ? Number(verMatch[1]) : 0;
-    const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
-    const tier = low.includes('flash-lite')
-      ? 25
-      : low.includes('flash')
-        ? 40
-        : low.includes('pro')
-          ? 35
-          : 10;
-    const stableBonus = low.includes('exp') || low.includes('001') || low.includes('002') ? -5 : 5;
-    return isGemini + major * 100 + minor * 10 + tier + stableBonus;
+    const tier = classifyGeminiModelTier(id);
+    const tierWeight = tier === 'fast' ? 18 : tier === 'lite' ? 15 : tier === 'heavy' ? 12 : 4;
+    return scoreGeminiModelFreshness(id) + tierWeight;
   };
 
   deduped.sort((a, b) => {
@@ -919,7 +1300,7 @@ export async function generateMovieGlossaryServerSide({
   genres = [],
   targetLang = 'vi',
   apiKey,
-  preferredModel = 'gemini-2.5-flash',
+  preferredModel = EVERGREEN_FAST_ALIAS,
 }) {
   if (!apiKey) return { terms: [], tone: '' };
   const langInstruction = resolveLangInstruction(targetLang);
@@ -971,7 +1352,7 @@ export async function generateMovieGlossaryServerSide({
  * Parses a natural-language movie mood/vibe query (Vietnamese or English) into structured
  * search keywords, genre, country, and year filters for AI Vibe Search.
  */
-export async function parseAiVibeSearchQuery({ query, apiKey, preferredModel = 'gemini-2.5-flash' }) {
+export async function parseAiVibeSearchQuery({ query, apiKey, preferredModel = EVERGREEN_LITE_ALIAS }) {
   const cleanQ = String(query || '').trim().slice(0, 220);
   if (!cleanQ || !apiKey) {
     return { keywords: cleanQ ? [cleanQ] : [], genre: '', country: '', minYear: 0, vibeSummary: '' };

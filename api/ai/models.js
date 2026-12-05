@@ -1,7 +1,7 @@
 import { metric } from '@vercel/functions';
 import { getServerGeminiConfig } from '../_lib/db.js';
 import { jsonResponse, optionsResponse, readJsonBody, requireAuth } from '../_lib/auth.js';
-import { fetchLiveGeminiModels } from '../_lib/gemini.js';
+import { getLiveGeminiModelsCached } from '../_lib/gemini.js';
 
 export async function OPTIONS() {
   return optionsResponse();
@@ -19,7 +19,7 @@ export async function GET(request) {
       return jsonResponse({ error: 'Server Gemini API Key is not configured yet by Admin' }, 503);
     }
 
-    const models = await fetchLiveGeminiModels(aiCfg.apiKey);
+    const models = await getLiveGeminiModelsCached(aiCfg.apiKey, { timeoutMs: 10000 });
     metric('ai.models', 1, { outcome: 'success' });
     return jsonResponse({
       ok: true,
@@ -45,7 +45,7 @@ export async function POST(request) {
     // Optional: allows signed-out user with their own personal API key to list models cleanly
     const customKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
     let keyToUse = customKey;
-    let defaultModel = 'gemini-3-flash-preview';
+    let defaultModel = 'gemini-flash-latest';
 
     if (!keyToUse) {
       const auth = await requireAuth(request, body);
@@ -59,7 +59,7 @@ export async function POST(request) {
       return jsonResponse({ error: 'No Gemini API Key available to load models' }, 400);
     }
 
-    const models = await fetchLiveGeminiModels(keyToUse);
+    const models = await getLiveGeminiModelsCached(keyToUse, { timeoutMs: 10000 });
     metric('ai.models', 1, { outcome: 'success' });
     return jsonResponse({
       ok: true,

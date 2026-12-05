@@ -97,10 +97,15 @@ export async function GET(request) {
       ok: true,
       accountStats,
       config: {
-        serverAiReady: Boolean(aiCfg.apiKey),
+        serverAiReady: Boolean(aiCfg.apiKey || aiCfg.groqApiKey),
+        serverGeminiReady: Boolean(aiCfg.apiKey),
+        serverGroqReady: Boolean(aiCfg.groqApiKey),
         hasEnvKey: aiCfg.hasEnvKey,
         hasVaultKey: aiCfg.hasVaultKey,
         maskedVaultKey: aiCfg.maskedVaultKey,
+        hasEnvGroqKey: aiCfg.hasEnvGroqKey,
+        hasVaultGroqKey: aiCfg.hasVaultGroqKey,
+        maskedGroqKey: aiCfg.maskedGroqKey,
         defaultModel: aiCfg.defaultModel,
         registrationMode: aiCfg.registrationMode,
         cachedSubtitlesCount: Number(poolStats?.[0]?.total_subs || 0),
@@ -154,20 +159,33 @@ export async function POST(request) {
           await setVaultConfigValue('gemini_api_key', trimmed);
         }
       }
+      if (typeof body.groqApiKey === 'string') {
+        const trimmedGroq = body.groqApiKey.trim();
+        if (trimmedGroq === '__CLEAR__') {
+          await setVaultConfigValue('groq_api_key', '');
+        } else if (trimmedGroq.length >= 15) {
+          await setVaultConfigValue('groq_api_key', trimmedGroq);
+        }
+      }
       if (typeof body.defaultModel === 'string' && body.defaultModel.trim()) {
         await setVaultConfigValue('default_gemini_model', body.defaultModel.trim().replace(/^models\//, ''));
       }
       if (body.registrationMode === 'OPEN' || body.registrationMode === 'INVITE_ONLY') {
         await setVaultConfigValue('registration_mode', body.registrationMode);
       }
-      const nextCfg = await getServerGeminiConfig();
+      const nextCfg = await getServerGeminiConfig({ bypassCache: true });
       return jsonResponse({
         ok: true,
         config: {
-          serverAiReady: Boolean(nextCfg.apiKey),
+          serverAiReady: Boolean(nextCfg.apiKey || nextCfg.groqApiKey),
+          serverGeminiReady: Boolean(nextCfg.apiKey),
+          serverGroqReady: Boolean(nextCfg.groqApiKey),
           hasEnvKey: nextCfg.hasEnvKey,
           hasVaultKey: nextCfg.hasVaultKey,
           maskedVaultKey: nextCfg.maskedVaultKey,
+          hasEnvGroqKey: nextCfg.hasEnvGroqKey,
+          hasVaultGroqKey: nextCfg.hasVaultGroqKey,
+          maskedGroqKey: nextCfg.maskedGroqKey,
           defaultModel: nextCfg.defaultModel,
           registrationMode: nextCfg.registrationMode,
         },
@@ -357,7 +375,7 @@ export async function POST(request) {
       const sourceType = String(body.sourceType || 'PHIMAPI_JSON').trim().toUpperCase();
       const baseUrl = String(body.baseUrl || '').trim();
       const countryHint = String(body.countryHint || 'global').trim().slice(0, 32);
-      const allowedTypes = new Set(['PHIMAPI_JSON', 'MACCMS_JSON', 'M3U_PLAYLIST', 'CUSTOM_JSON']);
+      const allowedTypes = new Set(['PHIMAPI_JSON', 'MACCMS_JSON', 'NGUONC_JSON', 'WIKIMEDIA_CINEMA', 'M3U_PLAYLIST', 'CUSTOM_JSON']);
       if (!name || !baseUrl) {
         return jsonResponse({ error: 'Source name and URL are required' }, 400);
       }

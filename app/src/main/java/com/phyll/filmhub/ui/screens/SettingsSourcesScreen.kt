@@ -738,7 +738,12 @@ fun SettingsSourcesScreen(
                                 ) {
                                     Text(
                                         text = if (snap != null) {
-                                            "Env Key: ${if (snap.hasEnvKey) "✅" else "❌"} • Vault: ${if (snap.hasVaultKey) snap.maskedVaultKey else "Env"} • Cloud Subs: ${snap.cachedSubtitlesCount}"
+                                            val groqTag = when {
+                                                snap.hasVaultGroqKey -> "✅ (${snap.maskedGroqKey})"
+                                                snap.hasEnvGroqKey -> "✅ Env"
+                                                else -> "⚪ Gói 1"
+                                            }
+                                            "Gemini: ${if (snap.hasVaultKey) snap.maskedVaultKey else if (snap.hasEnvKey) "✅ Env" else "❌"} • Groq Whisper: $groqTag • Cloud Subs: ${snap.cachedSubtitlesCount}"
                                         } else {
                                             "Loading Admin Vault..."
                                         },
@@ -748,7 +753,7 @@ fun SettingsSourcesScreen(
                                     OutlinedTextField(
                                         value = adminNewKeyInput,
                                         onValueChange = { adminNewKeyInput = it },
-                                        label = { Text("Rotate Server Gemini API Key (AES-256-GCM)", fontSize = 11.5.sp) },
+                                        label = { Text("Server Gemini (AIza...) or Groq Whisper (gsk_...) Key", fontSize = 11.5.sp) },
                                         singleLine = true,
                                         visualTransformation = PasswordVisualTransformation(),
                                         modifier = Modifier.fillMaxWidth(),
@@ -1619,10 +1624,12 @@ fun SettingsSourcesScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // Responsive: stacked on mobile phones, side-by-side on wide/TV!
-                val keyPlaceholder = if (hasKey) {
-                    "Đã lưu Key ($maskedKey) — chỉ dán lại nếu muốn đổi Key mới"
+                val hasGroq = com.phyll.filmhub.cloud.CloudSyncClient.localGroqApiKey.length >= 15
+                val keyPlaceholder = if (hasKey || hasGroq) {
+                    val groqBadge = if (hasGroq) " + Groq Whisper ⚡" else ""
+                    "Đã lưu Key ($maskedKey$groqBadge) — dán AIza... hoặc gsk_... để cập nhật"
                 } else {
-                    "Dán Google Gemini API Key (AIza...)..."
+                    "Dán Gemini Key (AIza...) hoặc Groq Whisper Key (gsk_... siêu tiết kiệm)"
                 }
                 if (isCompact) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1850,9 +1857,46 @@ fun SettingsSourcesScreen(
 
             // 6. Custom VOD Sources
             SectionBox(
-                title = "Nguồn Phim Mở Tùy Chỉnh",
-                subtitle = "Cắm thêm bất kỳ API JSON VOD CMS hoặc danh sách M3U/M3U8 nào."
+                title = "Nguồn Phim Mở Tùy Chỉnh & Kho Phim Xác Thực 1 Chạm",
+                subtitle = "Bấm 1 chạm để thêm nhanh các kho MacCMS / NguonC / M3U tốc độ cao hoặc tự dán link API bất kỳ."
             ) {
+                val quickPresets = remember {
+                    listOf(
+                        Triple("Suoni Cinema", "https://suoniapi.com/api.php/provide/vod", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("Jinying Global", "https://jyzyapi.com/api.php/provide/vod", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("NguonC Cinema", "https://phim.nguonc.com/api", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("Huya HD VOD", "https://www.huyaapi.com/api.php/provide/vod", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("Wujin Global", "https://api.wujinapi.me/api.php/provide/vod", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("Jisu 118k VOD", "https://jszyapi.com/api.php/provide/vod", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("NiuNiu 126k", "https://api.niuniuzy.me/api.php/provide/vod", VodProviderType.STANDARD_CMS_JSON),
+                        Triple("Live Movies TV", "https://iptv-org.github.io/iptv/categories/movies.m3u", VodProviderType.M3U_PLAYLIST)
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    quickPresets.forEach { (pName, pUrl, pType) ->
+                        val alreadyAdded = customProviders.any { it.baseUrl.equals(pUrl, ignoreCase = true) }
+                        Box(
+                            modifier = Modifier
+                                .tvFocusableClickable(
+                                    shape = RoundedCornerShape(99.dp),
+                                    unfocusedBorderColor = if (alreadyAdded) EmeraldPrimary.copy(alpha = 0.6f) else CinemaGlassBorder,
+                                    onClick = {
+                                        if (!alreadyAdded) onAddProvider(pName, pUrl, pType)
+                                    }
+                                )
+                                .background(if (alreadyAdded) EmeraldPrimary.copy(alpha = 0.2f) else CinemaSurfaceElevated)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (alreadyAdded) "✓ $pName" else "+ $pName",
+                                color = if (alreadyAdded) EmeraldNeon else TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
                 OutlinedTextField(
                     value = provName,
                     onValueChange = { provName = it },

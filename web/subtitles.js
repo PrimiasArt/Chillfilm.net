@@ -235,29 +235,189 @@ export async function fetchOpenSubtitlesV3(imdbId, isSeries, season = 1, episode
   }
 }
 
+/* ==================== DYNAMIC CLIENT MODEL RESOLVER & GÓI 1 + GÓI 2 TOKEN-SAVER HELPERS ==================== */
+const EVERGREEN_CLIENT_LITE = 'gemini-flash-lite-latest';
+const EVERGREEN_CLIENT_FAST = 'gemini-flash-latest';
+
+export function classifyClientGeminiTier(modelId) {
+  const low = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  if (!low.startsWith('gemini')) return 'other';
+  if (/flash-lite|-lite\b/.test(low)) return 'lite';
+  if (/\bpro\b|ultra|carbon|neon|argon|thinking/.test(low)) return 'heavy';
+  if (/\bflash\b|hydrogen/.test(low)) return 'fast';
+  return 'other';
+}
+
+function scoreClientModelFreshness(modelId) {
+  const low = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  if (low.endsWith('-latest')) return 1345;
+  const m = low.match(/gemini-(\d+)(?:\.(\d+))?/);
+  const major = m ? Number(m[1]) : 0;
+  const minor = m && m[2] ? Number(m[2]) : 0;
+  const bonus = /exp|-\d{3}$/.test(low) ? -4 : low.includes('preview') ? 1 : 6;
+  return 1000 + major * 100 + minor * 10 + bonus;
+}
+
+export function pickClientGeminiModel({ preferredModel = '', liveModels = [], economyMode = true } = {}) {
+  const validLive = Array.isArray(liveModels)
+    ? liveModels
+        .map((m) => (typeof m === 'string' ? m : m?.id || ''))
+        .map((id) => id.trim().replace(/^models\//, ''))
+        .filter((id) => id.toLowerCase().startsWith('gemini') && !/embedding|imagen|veo|tts|image|live/i.test(id))
+    : [];
+  const liveSet = new Set(validLive.map((id) => id.toLowerCase()));
+  const byFresh = (a, b) => scoreClientModelFreshness(b) - scoreClientModelFreshness(a);
+  const liteList = validLive.filter((id) => classifyClientGeminiTier(id) === 'lite').sort(byFresh);
+  const fastList = validLive.filter((id) => classifyClientGeminiTier(id) === 'fast').sort(byFresh);
+
+  const cleanPref = String(preferredModel || '').trim().replace(/^models\//, '');
+  const prefOk = Boolean(cleanPref) && (liveSet.has(cleanPref.toLowerCase()) || cleanPref.endsWith('-latest') || !validLive.length);
+  const prefTier = classifyClientGeminiTier(cleanPref);
+
+  if (economyMode) {
+    if (prefOk && prefTier === 'lite') return cleanPref;
+    if (liteList.length) return liteList[0];
+    if (prefOk && prefTier === 'fast') return cleanPref;
+    if (fastList.length) return fastList[0];
+    return EVERGREEN_CLIENT_LITE;
+  }
+  if (prefOk) return cleanPref;
+  return fastList[0] || liteList[0] || EVERGREEN_CLIENT_FAST;
+}
+
+function buildClientGeminiGenConfig(modelId, { jsonOutput = false, maxOutputTokens = 3072 } = {}) {
+  const clean = String(modelId || '').trim().replace(/^models\//, '').toLowerCase();
+  const cfg = {};
+  if (maxOutputTokens > 0) cfg.maxOutputTokens = maxOutputTokens;
+  if (jsonOutput) cfg.responseMimeType = 'application/json';
+
+  // Omit deprecated `temperature` on Gemini 3.5+, 4.x+, and rolling -latest aliases
+  const verMatch = clean.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  if (verMatch && !clean.endsWith('-latest')) {
+    const major = Number(verMatch[1]);
+    const minor = verMatch[2] ? Number(verMatch[2]) : 0;
+    if (major < 3 || (major === 3 && minor < 5)) {
+      cfg.temperature = 0.15;
+    }
+  }
+
+  const tier = classifyClientGeminiTier(clean);
+  if (verMatch && Number(verMatch[1]) >= 3) {
+    cfg.thinkingConfig = { thinkingLevel: tier === 'heavy' ? 'LOW' : 'MINIMAL' };
+  } else if (clean.startsWith('gemini-2.5')) {
+    cfg.thinkingConfig = { thinkingBudget: tier === 'heavy' ? 128 : 0 };
+  }
+  return cfg;
+}
+
+function applyGlossaryToTextLocal(text, movieContext) {
+  let out = String(text || '');
+  const terms = movieContext?.glossary?.terms;
+  if (!out || !Array.isArray(terms) || !terms.length) return out;
+  const sorted = terms
+    .filter((t) => t && String(t.src || '').trim().length >= 2 && String(t.dst || '').trim())
+    .sort((a, b) => String(b.src).length - String(a.src).length);
+  for (const pair of sorted) {
+    const src = String(pair.src).trim();
+    const dst = String(pair.dst).trim();
+    if (!src || !dst || src === dst) continue;
+    if (/^[A-Za-z0-9 _-]+$/.test(src)) {
+      const esc = src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = out.replace(new RegExp(`\\b${esc}\\b`, 'gi'), dst);
+    } else if (out.includes(src)) {
+      out = out.split(src).join(dst);
+    }
+  }
+  return out;
+}
+
+const RE_VI_STIFF_PRONOUNS = /\b(tôi|bạn|chúng tôi|các bạn|anh ấy|cô ấy|ông ấy|bà ấy|họ|của bạn|cho bạn|của tôi)\b/i;
+
+function needsSelectivePolishLocal(text, langCode = 'vi', hasContext = false) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  if (isSingleLineWrongScript(s, langCode)) return true;
+  const words = s.split(/\s+/).filter(Boolean);
+  if (words.length <= 2 && s.length <= 14) return false;
+  if (langCode === 'vi') {
+    if (RE_VI_STIFF_PRONOUNS.test(s)) return true;
+    if (hasContext && words.length >= 9) return true;
+    return s.length >= 46;
+  }
+  return words.length >= 10 || s.length >= 50;
+}
+
+function parseCompactIndexedLinesLocal(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json|text)?\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+  const map = new Map();
+  if (!cleaned) return map;
+  if (cleaned.startsWith('[')) {
+    const s = cleaned.indexOf('[');
+    const e = cleaned.lastIndexOf(']');
+    if (s >= 0 && e > s) {
+      try {
+        const arr = JSON.parse(cleaned.slice(s, e + 1));
+        arr.forEach((o, idx) => {
+          const k = typeof o?.i === 'number' ? o.i : idx;
+          if (typeof o?.t === 'string' && o.t.trim()) map.set(k, o.t.trim());
+        });
+        if (map.size > 0) return map;
+      } catch {
+        // fallback to pipe parser
+      }
+    }
+  }
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const m = rawLine.trim().match(/^\[?(\d+)\]?\s*\|\s*(.+)$/);
+    if (m) map.set(Number(m[1]), m[2].trim());
+  }
+  return map;
+}
+
 export async function translateCueBatch({
   cues,
   targetLang,
   geminiApiKey,
   geminiModel,
+  costMode = 'economy',
+  liveModels = [],
   cloudTranslator = null,
   movieContext = null,
   onEngine = null,
 }) {
   if (!cues.length) return cues;
   const langSpec = resolveLanguage(targetLang);
+  const modeNorm = String(costMode || 'economy').toLowerCase();
 
-  // 1. Centralized Secure NKI Cloud AI Gateway (uses server-side GEMINI_API_KEY — zero key exposed on client!)
+  // 0. Pure 0-Token Free Mode (Google Neural + Movie Glossary locking)
+  if (modeNorm === 'free') {
+    onEngine?.('neural-free');
+    const prepped = cues.map((c) => ({ ...c, text: applyGlossaryToTextLocal(c.text, movieContext) }));
+    const rough = await translateWithGoogleFree(prepped, langSpec.code);
+    return rough.map((c) => ({ ...c, text: applyGlossaryToTextLocal(c.text, movieContext) }));
+  }
+
+  // 1. Centralized Secure NKI Cloud AI Gateway (Hybrid Economy by default — saves ~80% tokens!)
   if (typeof cloudTranslator === 'function') {
     try {
+      const pickedModel = pickClientGeminiModel({
+        preferredModel: geminiModel,
+        liveModels,
+        economyMode: modeNorm !== 'full',
+      });
       const cloudTranslated = await cloudTranslator({
         cues,
         targetLang: langSpec.code,
-        model: geminiModel || 'gemini-3-flash-preview',
+        model: pickedModel,
+        costMode: modeNorm,
+        mode: modeNorm === 'economy' ? 'hybrid' : 'translate',
         movieContext,
       });
       if (cloudTranslated && cloudTranslated.length === cues.length && !hasWrongScriptForLang(cloudTranslated, langSpec.code)) {
-        onEngine?.('cloud-gemini');
+        onEngine?.(modeNorm === 'economy' ? 'cloud-hybrid' : 'cloud-gemini');
         return cloudTranslated;
       }
     } catch (e) {
@@ -265,10 +425,48 @@ export async function translateCueBatch({
     }
   }
 
-  // 2. Optional Personal Local Gemini API Key override (only if user explicitly entered one)
+  // 2. Optional Personal Local Gemini API Key override
   if (geminiApiKey && geminiApiKey.trim().length > 10) {
     try {
-      const translated = await translateWithGemini(cues, langSpec, geminiApiKey.trim(), geminiModel || 'gemini-3-flash-preview', movieContext);
+      const pickedModel = pickClientGeminiModel({
+        preferredModel: geminiModel,
+        liveModels,
+        economyMode: modeNorm !== 'full',
+      });
+      if (modeNorm === 'economy') {
+        // Gói 1 Local Hybrid: 100% Google Free + Glossary -> Selective Flash-Lite polish on ~25% complex lines!
+        const prepped = cues.map((c) => ({ ...c, text: applyGlossaryToTextLocal(c.text, movieContext) }));
+        const rough = await translateWithGoogleFree(prepped, langSpec.code);
+        const postGl = rough.map((c) => ({ ...c, text: applyGlossaryToTextLocal(c.text, movieContext) }));
+        const hasCtx = Boolean(movieContext?.title || movieContext?.glossary?.terms?.length);
+        const selIdx = [];
+        for (let i = 0; i < postGl.length; i++) {
+          if (needsSelectivePolishLocal(postGl[i].text, langSpec.code, hasCtx)) selIdx.push(i);
+        }
+        if (!selIdx.length) {
+          onEngine?.('local-hybrid');
+          return postGl;
+        }
+        const subset = selIdx.map((idx) => postGl[idx]);
+        const polishedSubset = await polishCueBatch({
+          cues: subset,
+          targetLang: langSpec.code,
+          geminiApiKey: geminiApiKey.trim(),
+          geminiModel: pickedModel,
+          liveModels,
+          movieContext,
+        });
+        const merged = postGl.slice();
+        for (let k = 0; k < selIdx.length; k++) {
+          if (polishedSubset[k]?.text && !isSingleLineWrongScript(polishedSubset[k].text, langSpec.code)) {
+            merged[selIdx[k]] = { ...merged[selIdx[k]], text: polishedSubset[k].text };
+          }
+        }
+        onEngine?.('local-hybrid');
+        return merged;
+      }
+
+      const translated = await translateWithGemini(cues, langSpec, geminiApiKey.trim(), pickedModel, movieContext);
       if (translated && translated.length === cues.length && !hasWrongScriptForLang(translated, langSpec.code)) {
         onEngine?.('local-gemini');
         return translated;
@@ -278,9 +476,11 @@ export async function translateCueBatch({
     }
   }
 
-  // 3. Fast Free Neural Translation fallback (works out-of-the-box with zero API key!)
+  // 3. Fast Free Neural Translation + Glossary fallback
   onEngine?.('neural-free');
-  return translateWithGoogleFree(cues, langSpec.code);
+  const prepped = cues.map((c) => ({ ...c, text: applyGlossaryToTextLocal(c.text, movieContext) }));
+  const rough = await translateWithGoogleFree(prepped, langSpec.code);
+  return rough.map((c) => ({ ...c, text: applyGlossaryToTextLocal(c.text, movieContext) }));
 }
 
 const RE_AUDIO_HALLUCINATION = /(?:cảm ơn (?:các )?bạn đã (?:xem|theo dõi|lắng nghe)|hãy (?:like|đăng ký|subscribe) kênh|đăng ký kênh để không bỏ lỡ|nhấn chuông thông báo|subtitles?\s+by|translated\s+by|amara\.org|thank(?:s| you)\s+for\s+watching|please\s+subscribe|subscribe\s+to\s+(?:our|my|the)\s+channel|mbc\s*뉴스|ご視聴ありがとう|チャンネル登録|请不吝点赞|请订阅|字幕由|感謝觀看|谢谢观看|감사합니다\s*구독)/i;
@@ -400,9 +600,8 @@ export function sanitizeAndPolishAudioCues(rawCues) {
 
 let _sharedVadCtx = null;
 /**
- * Conservative client-side VAD / Digital Silence detector for ADTS AAC audio buffers.
- * Returns `false` ONLY when the decoded waveform is truly silent (peak < 0.0025 & RMS < 0.0006),
- * saving Gemini Audio quota on blank intros/outros while NEVER dropping quiet dialogue.
+ * Voice-Band (300Hz–3400Hz) + Syllable Modulation Client-Side VAD for ADTS AAC buffers.
+ * Rejects digital silence AND non-vocal ambient rumble/drone/SFX while keeping soft whispers & speech over BGM.
  */
 export async function estimateAdtsAudioHasSpeech(adtsUint8) {
   try {
@@ -417,19 +616,68 @@ export async function estimateAdtsAudioHasSpeech(adtsUint8) {
     const audioBuf = await _sharedVadCtx.decodeAudioData(copy);
     if (!audioBuf || !audioBuf.length) return true;
     const data = audioBuf.getChannelData(0);
-    const step = Math.max(1, Math.floor(data.length / 12000));
-    let sumSq = 0;
+    const sr = Math.max(8000, audioBuf.sampleRate || 44100);
+
+    // Downsample to ~8kHz equivalent stride for fast <2ms voice-band IIR filtering
+    const stride = Math.max(1, Math.floor(sr / 8000));
+    const effSr = sr / stride;
+    const hpAlpha = effSr / (effSr + 2 * Math.PI * 300);
+    const lpAlpha = (2 * Math.PI * 3400) / (effSr + 2 * Math.PI * 3400);
+
+    let prevX = 0;
+    let hpY = 0;
+    let bpY = 0;
+    let fullSumSq = 0;
+    let voiceSumSq = 0;
     let peak = 0;
-    let count = 0;
-    for (let i = 0; i < data.length; i += step) {
-      const v = Math.abs(data[i]);
-      if (v > peak) peak = v;
-      sumSq += v * v;
-      count += 1;
+    let n = 0;
+
+    // 200ms frame energies to detect human syllable envelope modulation vs flat hum/static
+    const frameSamples = Math.max(32, Math.round(effSr * 0.2));
+    let curFrameSq = 0;
+    let curFrameN = 0;
+    const frameRmsList = [];
+
+    for (let i = 0; i < data.length; i += stride) {
+      const x = data[i];
+      const ax = Math.abs(x);
+      if (ax > peak) peak = ax;
+      fullSumSq += x * x;
+
+      hpY = hpAlpha * (hpY + x - prevX);
+      prevX = x;
+      bpY = bpY + lpAlpha * (hpY - bpY);
+      voiceSumSq += bpY * bpY;
+      n += 1;
+
+      curFrameSq += bpY * bpY;
+      curFrameN += 1;
+      if (curFrameN >= frameSamples) {
+        frameRmsList.push(Math.sqrt(curFrameSq / curFrameN));
+        curFrameSq = 0;
+        curFrameN = 0;
+      }
     }
-    const rms = count > 0 ? Math.sqrt(sumSq / count) : 1;
-    // True near-digital silence only (never skip soft dialogue!)
-    return !(peak < 0.0025 && rms < 0.0006);
+    if (!n) return true;
+    const fullRms = Math.sqrt(fullSumSq / n);
+    const voiceRms = Math.sqrt(voiceSumSq / n);
+
+    // 1. Near-digital silence
+    if (peak < 0.0028 && fullRms < 0.0007) return false;
+    // 2. Zero vocal-band energy (pure sub-bass rumble / wind / silent carrier)
+    if (voiceRms < 0.00045) return false;
+
+    // 3. Check if at least one 200ms syllable burst rises above background floor
+    if (frameRmsList.length >= 6) {
+      const sorted = frameRmsList.slice().sort((a, b) => a - b);
+      const p90 = sorted[Math.floor(sorted.length * 0.9)] || 0;
+      const p20 = sorted[Math.floor(sorted.length * 0.2)] || 0.00001;
+      // Flat steady-state drone/hum with very weak vocal band and zero syllable peaks
+      if (p90 < 0.0011 && p90 / Math.max(0.00005, p20) < 1.35) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return true;
   }
@@ -440,18 +688,24 @@ export async function polishCueBatch({
   targetLang,
   geminiApiKey,
   geminiModel,
+  liveModels = [],
   cloudPolisher = null,
   movieContext = null,
 }) {
   if (!cues?.length) return cues || [];
   const langSpec = resolveLanguage(targetLang);
+  const pickedModel = pickClientGeminiModel({
+    preferredModel: geminiModel,
+    liveModels,
+    economyMode: true,
+  });
 
   if (typeof cloudPolisher === 'function') {
     try {
       const polished = await cloudPolisher({
         cues,
         targetLang: langSpec.code,
-        model: geminiModel || 'gemini-2.5-flash',
+        model: pickedModel,
         movieContext,
       });
       if (polished && polished.length === cues.length && !hasWrongScriptForLang(polished, langSpec.code)) {
@@ -463,8 +717,9 @@ export async function polishCueBatch({
   }
 
   if (geminiApiKey && geminiApiKey.trim().length > 10) {
-    const cleanModel = (geminiModel || 'gemini-2.5-flash').replace(/^models\//, '');
-    const payload = cues.map((c, idx) => ({ i: idx, t: c.text }));
+    const compactInput = cues
+      .map((c, idx) => `${idx}|${String(c.text || '').replace(/\r?\n/g, ' ').replace(/\|/g, ' ').trim()}`)
+      .join('\n');
     const ctxLine = movieContext?.title
       ? `Movie: "${movieContext.title}"${movieContext.genres?.length ? ` [${movieContext.genres.join(', ')}]` : ''}.`
       : '';
@@ -472,116 +727,350 @@ export async function polishCueBatch({
       ? movieContext.glossary.terms.filter((t) => t?.src && t?.dst).slice(0, 20).map((t) => `${t.src}=${t.dst}`).join('; ')
       : '';
     const prompt = [
-      `Polish these ${payload.length} movie subtitle lines into natural cinema ${langSpec.prompt}.`,
+      `Polish these ${cues.length} movie subtitle lines into natural cinema ${langSpec.prompt}.`,
       ctxLine,
       glTerms ? `Glossary (strict): ${glTerms}` : '',
-      'Fix misheard names, unify pronouns & honorifics, keep meaning exact, output JSON array [{"i":0,"t":"..."}].',
-      JSON.stringify(payload),
+      'Fix names per glossary, unify genre pronouns/honorifics, keep exact meaning & 1-to-1 indices.',
+      'Output ONLY plain lines: index|polished subtitle (no JSON, no markdown).',
+      compactInput,
     ].filter(Boolean).join('\n');
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(geminiApiKey.trim())}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.15, responseMimeType: 'application/json', maxOutputTokens: 4096 },
-      }),
-    });
-    if (res.ok) {
+
+    for (const useThinking of [true, false]) {
+      const genConfig = buildClientGeminiGenConfig(pickedModel, { jsonOutput: false, maxOutputTokens: 4096 });
+      if (!useThinking) delete genConfig.thinkingConfig;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(pickedModel)}:generateContent?key=${encodeURIComponent(geminiApiKey.trim())}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: genConfig,
+        }),
+      });
+      if (!res.ok) {
+        if (useThinking && res.status === 400) continue;
+        break;
+      }
       const json = await res.json();
       const raw = (json?.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought && p.text).map((p) => p.text).join('').trim();
-      const s = raw.indexOf('[');
-      const e = raw.lastIndexOf(']');
-      if (s >= 0 && e > s) {
-        const arr = JSON.parse(raw.slice(s, e + 1));
-        const map = new Map();
-        arr.forEach((o, idx) => {
-          const k = typeof o?.i === 'number' ? o.i : idx;
-          if (typeof o?.t === 'string' && o.t.trim() && !isSingleLineWrongScript(o.t.trim(), langSpec.code)) {
-            map.set(k, o.t.trim());
-          }
+      const map = parseCompactIndexedLinesLocal(raw);
+      if (map.size > 0) {
+        return cues.map((c, idx) => {
+          const v = map.get(idx);
+          return v && !isSingleLineWrongScript(v, langSpec.code) ? { ...c, text: v } : c;
         });
-        return cues.map((c, idx) => ({ ...c, text: map.get(idx) || c.text }));
       }
+      break;
     }
   }
   return cues;
 }
 
+/* ==================== LOSSLESS ADTS -> M4A MUXER & GROQ WHISPER DIRECT (GÓI 2 CLIENT) ==================== */
+const ADTS_SR_TABLE = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+function u32beLocal(n) {
+  return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+}
+function u16beLocal(n) {
+  return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
+}
+function asciiLocal(s) {
+  const b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i) & 0xff;
+  return b;
+}
+function concatLocal(arrs) {
+  let len = 0;
+  for (const a of arrs) len += a.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const a of arrs) {
+    out.set(a, off);
+    off += a.length;
+  }
+  return out;
+}
+function boxLocal(type, ...payloads) {
+  let plen = 0;
+  for (const p of payloads) plen += p.length;
+  const out = new Uint8Array(8 + plen);
+  const tot = 8 + plen;
+  out[0] = (tot >>> 24) & 0xff;
+  out[1] = (tot >>> 16) & 0xff;
+  out[2] = (tot >>> 8) & 0xff;
+  out[3] = tot & 0xff;
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i) & 0xff;
+  let off = 8;
+  for (const p of payloads) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function fullBoxLocal(type, ver, flags, ...payloads) {
+  return boxLocal(type, new Uint8Array([ver & 0xff, (flags >>> 16) & 0xff, (flags >>> 8) & 0xff, flags & 0xff]), ...payloads);
+}
+
+export function wrapAdtsToM4aClient(adtsBytes) {
+  if (!(adtsBytes instanceof Uint8Array) || adtsBytes.length < 16) return null;
+  const rawFrames = [];
+  let totalRaw = 0;
+  let totalSamples = 0;
+  let aot = 2;
+  let sfIdx = 4;
+  let chCfg = 2;
+  let locked = false;
+  let pos = 0;
+  const len = adtsBytes.length;
+
+  while (pos + 7 <= len) {
+    if (pos + 10 <= len && adtsBytes[pos] === 0x49 && adtsBytes[pos + 1] === 0x44 && adtsBytes[pos + 2] === 0x33) {
+      const sz = ((adtsBytes[pos + 6] & 0x7f) << 21) | ((adtsBytes[pos + 7] & 0x7f) << 14) | ((adtsBytes[pos + 8] & 0x7f) << 7) | (adtsBytes[pos + 9] & 0x7f);
+      pos += 10 + sz;
+      continue;
+    }
+    if (adtsBytes[pos] !== 0xff || (adtsBytes[pos + 1] & 0xf6) !== 0xf0) {
+      pos += 1;
+      continue;
+    }
+    const hdrLen = (adtsBytes[pos + 1] & 0x01) ? 7 : 9;
+    const fAot = ((adtsBytes[pos + 2] >> 6) & 0x03) + 1;
+    const fSf = (adtsBytes[pos + 2] >> 2) & 0x0f;
+    const fCh = ((adtsBytes[pos + 2] & 0x01) << 2) | ((adtsBytes[pos + 3] >> 6) & 0x03);
+    const fLen = ((adtsBytes[pos + 3] & 0x03) << 11) | (adtsBytes[pos + 4] << 3) | ((adtsBytes[pos + 5] >> 5) & 0x07);
+    if (fSf >= ADTS_SR_TABLE.length || fLen <= hdrLen || fLen > 8192 || pos + fLen > len) {
+      pos += 1;
+      continue;
+    }
+    if (!locked) {
+      aot = fAot || 2;
+      sfIdx = fSf;
+      chCfg = fCh > 0 ? fCh : 2;
+      locked = true;
+    }
+    const unit = adtsBytes.subarray(pos + hdrLen, pos + fLen);
+    if (unit.length) {
+      rawFrames.push(unit);
+      totalRaw += unit.length;
+      totalSamples += ((adtsBytes[pos + 6] & 0x03) + 1) * 1024;
+    }
+    pos += fLen;
+  }
+  if (!rawFrames.length) return null;
+
+  const sr = ADTS_SR_TABLE[sfIdx] || 44100;
+  const count = rawFrames.length;
+  const asc0 = ((aot & 0x1f) << 3) | ((sfIdx >> 1) & 0x07);
+  const asc1 = ((sfIdx & 0x01) << 7) | ((chCfg & 0x0f) << 3);
+  const ftyp = boxLocal('ftyp', asciiLocal('M4A '), u32beLocal(0), asciiLocal('M4A '), asciiLocal('mp42'), asciiLocal('isom'));
+  const matrix = concatLocal([
+    u32beLocal(0x00010000), u32beLocal(0), u32beLocal(0),
+    u32beLocal(0), u32beLocal(0x00010000), u32beLocal(0),
+    u32beLocal(0), u32beLocal(0), u32beLocal(0x40000000),
+  ]);
+  const mvhd = fullBoxLocal('mvhd', 0, 0, u32beLocal(0), u32beLocal(0), u32beLocal(sr), u32beLocal(totalSamples), u32beLocal(0x00010000), u16beLocal(0x0100), new Uint8Array(10), matrix, new Uint8Array(24), u32beLocal(2));
+  const tkhd = fullBoxLocal('tkhd', 0, 7, u32beLocal(0), u32beLocal(0), u32beLocal(1), u32beLocal(0), u32beLocal(totalSamples), new Uint8Array(8), u16beLocal(0), u16beLocal(0), u16beLocal(0x0100), u16beLocal(0), matrix, u32beLocal(0), u32beLocal(0));
+  const mdhd = fullBoxLocal('mdhd', 0, 0, u32beLocal(0), u32beLocal(0), u32beLocal(sr), u32beLocal(totalSamples), u16beLocal(0x55c4), u16beLocal(0));
+  const hdlr = fullBoxLocal('hdlr', 0, 0, u32beLocal(0), asciiLocal('soun'), new Uint8Array(12), asciiLocal('SoundHandler\0'));
+  const smhd = fullBoxLocal('smhd', 0, 0, u16beLocal(0), u16beLocal(0));
+  const dinf = boxLocal('dinf', fullBoxLocal('dref', 0, 0, u32beLocal(1), fullBoxLocal('url ', 0, 1)));
+  const esds = fullBoxLocal('esds', 0, 0, concatLocal([
+    new Uint8Array([0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x20, 0x00]),
+    u32beLocal(192000), u32beLocal(128000),
+    new Uint8Array([0x05, 0x02, asc0, asc1, 0x06, 0x01, 0x02]),
+  ]));
+  const mp4a = boxLocal('mp4a', new Uint8Array(6), u16beLocal(1), new Uint8Array(8), u16beLocal(chCfg), u16beLocal(16), u16beLocal(0), u16beLocal(0), u32beLocal((Math.min(65535, sr) << 16) >>> 0), esds);
+  const stsd = fullBoxLocal('stsd', 0, 0, u32beLocal(1), mp4a);
+  const stts = fullBoxLocal('stts', 0, 0, u32beLocal(1), u32beLocal(count), u32beLocal(Math.round(totalSamples / count) || 1024));
+  const stsc = fullBoxLocal('stsc', 0, 0, u32beLocal(1), u32beLocal(1), u32beLocal(count), u32beLocal(1));
+  const szBuf = new Uint8Array(count * 4);
+  const szView = new DataView(szBuf.buffer);
+  for (let i = 0; i < count; i++) szView.setUint32(i * 4, rawFrames[i].length, false);
+  const stsz = fullBoxLocal('stsz', 0, 0, u32beLocal(0), u32beLocal(count), szBuf);
+
+  const buildMoov = (off) => {
+    const stco = fullBoxLocal('stco', 0, 0, u32beLocal(1), u32beLocal(off));
+    return boxLocal('moov', mvhd, boxLocal('trak', tkhd, boxLocal('mdia', mdhd, hdlr, boxLocal('minf', smhd, dinf, boxLocal('stbl', stsd, stts, stsc, stsz, stco)))));
+  };
+  const dry = buildMoov(0);
+  const moov = buildMoov(ftyp.length + dry.length + 8);
+  const mdat = boxLocal('mdat', ...rawFrames);
+  return concatLocal([ftyp, moov, mdat]);
+}
+
+function base64ToUint8Local(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 export async function transcribeAudioChunkDirect({
   audioBase64,
+  adtsBytes = null,
   mimeType = 'audio/webm',
   chunkStartOffsetMs = 0,
-  chunkDurationMs = 18000,
+  chunkDurationMs = 68000,
   targetLang = 'vi',
   apiKey = '',
-  modelId = 'gemini-3-flash-preview',
+  groqApiKey = '',
+  costMode = 'economy',
+  modelId = '',
+  liveModels = [],
   movieContext = null,
   previousLines = [],
   retrySensitive = false,
 }) {
-  if (!apiKey || apiKey.trim().length < 15 || !audioBase64) return [];
   const langSpec = resolveLanguage(targetLang);
-  const cleanModel = (modelId || 'gemini-3-flash-preview').replace(/^models\//, '');
-  const durMs = Math.max(4000, Number(chunkDurationMs || 28000));
+  const cleanGroq = String(groqApiKey || '').trim();
+  const cleanGemini = String(apiKey || '').trim();
+  const modeNorm = String(costMode || 'economy').toLowerCase();
+
+  // ==================== GÓI 2 DIRECT: PERSONAL GROQ WHISPER + HYBRID POLISH ====================
+  if (cleanGroq.length >= 15 && modeNorm !== 'full') {
+    try {
+      let rawBytes = adtsBytes instanceof Uint8Array && adtsBytes.length > 64 ? adtsBytes : base64ToUint8Local(audioBase64);
+      let finalMime = mimeType;
+      let finalExt = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('mpeg') ? 'mp3' : 'webm';
+      if (mimeType.includes('aac') || (rawBytes[0] === 0xff && (rawBytes[1] & 0xf6) === 0xf0)) {
+        const m4a = wrapAdtsToM4aClient(rawBytes);
+        if (!m4a) return [];
+        rawBytes = m4a;
+        finalMime = 'audio/mp4';
+        finalExt = 'm4a';
+      }
+      const form = new FormData();
+      form.append('file', new Blob([rawBytes], { type: finalMime }), `chunk.${finalExt}`);
+      form.append('model', 'whisper-large-v3-turbo');
+      form.append('response_format', 'verbose_json');
+      form.append('temperature', '0');
+
+      const wRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cleanGroq}` },
+        body: form,
+      });
+      if (wRes.ok) {
+        const wJson = await wRes.json();
+        const segs = Array.isArray(wJson?.segments) ? wJson.segments : [];
+        const maxRelMs = Math.max(4000, Number(chunkDurationMs || 68000)) + 5000;
+        const rawCues = [];
+        for (const seg of segs) {
+          const text = String(seg?.text || '').replace(/\s+/g, ' ').trim();
+          if (!text) continue;
+          const nsp = Number(seg.no_speech_prob ?? 0);
+          const alp = Number(seg.avg_logprob ?? -0.25);
+          const cr = Number(seg.compression_ratio ?? 1);
+          if (nsp > 0.82 || (nsp > 0.62 && alp < -0.75) || cr > 2.65 || isAudioHallucinationLine(text)) continue;
+          const sSec = Number(seg.start ?? 0);
+          const eSec = Number(seg.end ?? sSec + 2.2);
+          if (!Number.isFinite(sSec) || sSec * 1000 > maxRelMs) continue;
+          const relS = Math.max(0, Math.min(maxRelMs, Math.round(sSec * 1000)));
+          const relE = Math.max(relS + 550, Math.min(maxRelMs + 2000, Math.round(eSec * 1000)));
+          rawCues.push({ id: rawCues.length + 1, startMs: chunkStartOffsetMs + relS, endMs: chunkStartOffsetMs + relE, text });
+        }
+        if (!rawCues.length) return [];
+        const translated = await translateCueBatch({
+          cues: rawCues,
+          targetLang: langSpec.code,
+          geminiApiKey: cleanGemini,
+          geminiModel: modelId,
+          costMode: modeNorm,
+          liveModels,
+          movieContext,
+        });
+        return sanitizeAndPolishAudioCues(translated);
+      }
+    } catch (groqErr) {
+      console.warn('[Groq Whisper Direct] fallback to Gemini Audio:', groqErr?.message || groqErr);
+      if (cleanGemini.length < 15) throw groqErr;
+    }
+  }
+
+  // ==================== GÓI 1 DIRECT: DYNAMIC ECONOMY FLASH-LITE AUDIO ====================
+  if (cleanGemini.length < 15 || !audioBase64) return [];
+  const cleanModel = pickClientGeminiModel({
+    preferredModel: modelId,
+    liveModels,
+    economyMode: modeNorm !== 'full',
+  });
+  const durMs = Math.max(4000, Number(chunkDurationMs || 68000));
   const durSecNum = durMs / 1000;
   const durationSec = durSecNum.toFixed(1);
   const ctxHint = movieContext?.title
     ? `Movie context: "${movieContext.title}"${movieContext.genres?.length ? ` [${movieContext.genres.join(', ')}]` : ''} — adapt tone and pronouns naturally.\n`
     : '';
   const cleanPrev = Array.isArray(previousLines)
-    ? previousLines.map((l) => String(l || '').trim().slice(0, 120)).filter(Boolean).slice(-5)
+    ? previousLines.map((l) => String(l || '').trim().slice(0, 110)).filter(Boolean).slice(-4)
     : [];
   const prevHint = cleanPrev.length
-    ? `Preceding lines before 0.0s (CONTEXT ONLY for consistent pronouns/names — DO NOT repeat):\n${cleanPrev.map((l, i) => `- ${i + 1}: "${l}"`).join('\n')}\n`
+    ? `Preceding lines before 0.0s (CONTEXT ONLY — DO NOT repeat):\n${cleanPrev.map((l) => `- ${l}`).join('\n')}\n`
     : '';
-  const systemText = `You are a professional movie subtitle translator. Listen carefully to the ENTIRE audio clip from start to end and output complete time-aligned subtitles WRITTEN STRICTLY IN ${langSpec.name} (${langSpec.native}). NEVER transcribe in the original spoken language. NEVER skip the second half of the clip or quiet dialogue. NEVER invent YouTube/outro phrases during silence.`;
+  const systemText = `You are a cinema subtitle translator. Output complete time-aligned subtitles WRITTEN STRICTLY IN ${langSpec.name} (${langSpec.native}). NEVER transcribe in the original spoken language. NEVER invent outro/subscribe phrases during music or silence.`;
   const sensitivityLine = retrySensitive
-    ? `IMPORTANT RECOVERY: There IS spoken dialogue in this ${durationSec}s clip (possibly quiet or over music). Capture EVERY audible spoken sentence from 0.0s to ${durationSec}s.\n`
-    : `COVERAGE RULE: Translate EVERY spoken sentence from 0.0s all the way to ${durationSec}s without stopping early.\n`;
-  const prompt = `Listen to this ${durationSec}-second movie audio clip (starts at 0.0s, ends at ${durationSec}s).\nTRANSLATE ALL spoken dialogue directly into ${langSpec.prompt}.\nCRITICAL RULE: Every "t" MUST be 100% in ${langSpec.name} (${langSpec.native}). NEVER output the original spoken language (e.g. NEVER output Chinese characters when translating into Vietnamese).\n${sensitivityLine}${ctxHint}${prevHint}Rules:\n- "s" and "e" = float seconds relative to 0.0 (0.0 <= s < e <= ${durationSec}), 1.1s-4.6s per cue, max ~76 chars.\n- Only return [] if 100% silence/instrumental music with zero speech.\nReturn ONLY JSON array: [{"s":1.2,"e":3.6,"t":"subtitle in ${langSpec.name}"}]`;
+    ? `Capture ALL audible speech including soft/fast dialogue across 0.0s-${durationSec}s.\n`
+    : `Translate EVERY spoken sentence across 0.0s-${durationSec}s.\n`;
+  const prompt = `Clip: 0.0s to ${durationSec}s. Translate ALL spoken dialogue into ${langSpec.prompt}.\n${sensitivityLine}${ctxHint}${prevHint}Output ONLY plain lines in exact pipe format: startSec|endSec|subtitle in ${langSpec.name}\nIf 100% silence/music/SFX with zero speech, output: NONE`;
 
-  const genConfig = { temperature: 0.15, responseMimeType: 'application/json', maxOutputTokens: 4096 };
-  const lower = cleanModel.toLowerCase();
-  if (lower.startsWith('gemini-3') && lower.includes('flash')) genConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
-  else if (lower.startsWith('gemini-2.5') && lower.includes('flash') && !retrySensitive) genConfig.thinkingConfig = { thinkingBudget: 0 };
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemText }] },
-      contents: [
-        {
-          parts: [
-            { inline_data: { mime_type: mimeType, data: audioBase64 } },
-            { text: prompt },
-          ],
-        },
-      ],
-      generationConfig: genConfig,
-    }),
-  });
-  if (!res.ok) throw new Error(`Gemini Audio HTTP ${res.status}`);
-  const json = await res.json();
-  const parts = json?.candidates?.[0]?.content?.parts || [];
   let raw = '';
-  for (const p of parts) {
-    if (!p.thought && p.text) raw = p.text.trim();
+  for (const useThinking of [true, false]) {
+    const genConfig = buildClientGeminiGenConfig(cleanModel, { jsonOutput: false, maxOutputTokens: 3072 });
+    if (!useThinking) delete genConfig.thinkingConfig;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(cleanGemini)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemText }] },
+        contents: [
+          {
+            parts: [
+              { inline_data: { mime_type: mimeType, data: audioBase64 } },
+              { text: prompt },
+            ],
+          },
+        ],
+        generationConfig: genConfig,
+      }),
+    });
+    if (!res.ok) {
+      if (useThinking && res.status === 400) continue;
+      throw new Error(`Gemini Audio HTTP ${res.status}`);
+    }
+    const json = await res.json();
+    const parts = json?.candidates?.[0]?.content?.parts || [];
+    for (const p of parts) {
+      if (!p.thought && p.text) raw = p.text.trim();
+    }
+    break;
   }
-  const s = raw.indexOf('[');
-  const e = raw.lastIndexOf(']');
+
+  const cleaned = raw.replace(/^```(?:json|text)?\s*/i, '').replace(/```\s*$/, '').trim();
+  if (!cleaned || /^none$/i.test(cleaned) || cleaned === '[]') return [];
+
   let arr = [];
-  if (s >= 0 && e > s) {
-    try { arr = JSON.parse(raw.slice(s, e + 1)); } catch { arr = []; }
+  const s = cleaned.indexOf('[');
+  const e = cleaned.lastIndexOf(']');
+  if (s >= 0 && e > s && cleaned.slice(s, s + 20).includes('{')) {
+    try { arr = JSON.parse(cleaned.slice(s, e + 1)); } catch { arr = []; }
   }
-  if (!arr.length && s >= 0) {
-    const matches = raw.slice(s).match(/\{[^{}]*"(?:t|text)"\s*:\s*"(?:\\.|[^"\\])*"[^{}]*\}/g) || [];
-    for (const m of matches) {
-      try { arr.push(JSON.parse(m)); } catch { /* ignore */ }
+  if (!arr.length) {
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const p1 = line.indexOf('|');
+      const p2 = p1 > 0 ? line.indexOf('|', p1 + 1) : -1;
+      if (p1 > 0 && p2 > p1) {
+        const sVal = parseFloat(line.slice(0, p1).trim());
+        const eVal = parseFloat(line.slice(p1 + 1, p2).trim());
+        const tVal = line.slice(p2 + 1).trim();
+        if (Number.isFinite(sVal) && tVal) {
+          arr.push({ s: sVal, e: Number.isFinite(eVal) ? eVal : sVal + 2.4, t: tVal });
+        }
+      }
     }
   }
+
   const out = [];
   const baseOffsetSec = Number(chunkStartOffsetMs || 0) / 1000;
   for (let i = 0; i < arr.length; i++) {
@@ -603,16 +1092,13 @@ export async function transcribeAudioChunkDirect({
     out.push({ id: i + 1, startMs: chunkStartOffsetMs + relStart, endMs: chunkStartOffsetMs + relEnd, text: txt });
   }
   out.sort((a, b) => a.startMs - b.startMs);
-  // Safety net: if direct Gemini audio slipped into wrong script (e.g. Chinese Hanzi for Vietnamese), repair via text translation!
+
+  // Zero-token wrong-script safety net via Google Neural Free (never double-bills Gemini!)
   if (out.length && (hasWrongScriptForLang(out, langSpec.code) || out.some((c) => isSingleLineWrongScript(c.text, langSpec.code)))) {
     try {
-      const repaired = await translateWithGemini(out, langSpec, apiKey.trim(), cleanModel, movieContext);
-      if (repaired.length === out.length && !hasWrongScriptForLang(repaired, langSpec.code)) {
-        return sanitizeAndPolishAudioCues(repaired);
-      }
       return sanitizeAndPolishAudioCues(await translateWithGoogleFree(out, langSpec.code));
     } catch {
-      return sanitizeAndPolishAudioCues(await translateWithGoogleFree(out, langSpec.code));
+      return sanitizeAndPolishAudioCues(out);
     }
   }
   return sanitizeAndPolishAudioCues(out);
@@ -1092,46 +1578,44 @@ export async function saveCachedEpisodeSub(cacheKey, payload, { forceOverwrite =
 }
 
 async function translateWithGemini(cues, langSpec, apiKey, modelId, movieContext = null) {
-  const cleanModel = modelId.replace(/^models\//, '') || 'gemini-3-flash-preview';
-  const inputPayload = cues.map((c, idx) => ({ i: idx, t: c.text.replace(/\n/g, ' ') }));
+  const cleanModel = (modelId || EVERGREEN_CLIENT_LITE).replace(/^models\//, '') || EVERGREEN_CLIENT_LITE;
+  const compactInput = cues
+    .map((c, idx) => `${idx}|${String(c.text || '').replace(/\r?\n/g, ' ').replace(/\|/g, ' ').trim()}`)
+    .join('\n');
   const ctxHint = movieContext?.title
     ? `Movie context: "${movieContext.title}"${movieContext.genres?.length ? ` [${movieContext.genres.join(', ')}]` : ''} — adapt pronouns & tone naturally.\n`
     : '';
-  const systemText = `You are a professional cinema subtitle translator. EVERY translated line MUST be written strictly in ${langSpec.name} (${langSpec.native}). Never leave source text untranslated or output Chinese characters unless target language is Chinese.`;
-  const prompt = `Translate EVERY line into ${langSpec.prompt}.\nSTRICT RULE: Output MUST be 100% in ${langSpec.name} (${langSpec.native}).\n${ctxHint}Keep concise, natural, idiomatic.\nReturn ONLY JSON array: [{"i":0,"t":"..."}]\nInput:\n${JSON.stringify(inputPayload)}`;
+  const systemText = `You are a cinema subtitle translator. EVERY translated line MUST be written strictly in ${langSpec.name} (${langSpec.native}). Never leave source text untranslated or output Chinese characters unless target language is Chinese.`;
+  const prompt = `Translate EVERY line into ${langSpec.prompt}.\nSTRICT RULE: Output MUST be 100% in ${langSpec.name} (${langSpec.native}).\n${ctxHint}Output ONLY plain lines: index|translated subtitle (keep exact indices, no JSON, no markdown).\nInput:\n${compactInput}`;
 
-  const genConfig = { temperature: 0.15, responseMimeType: 'application/json' };
-  const lower = cleanModel.toLowerCase();
-  if (lower.startsWith('gemini-3') && lower.includes('flash')) {
-    genConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
-  } else if (lower.startsWith('gemini-2.5') && lower.includes('flash')) {
-    genConfig.thinkingConfig = { thinkingBudget: 0 };
+  for (const useThinking of [true, false]) {
+    const genConfig = buildClientGeminiGenConfig(cleanModel, { jsonOutput: false, maxOutputTokens: 4096 });
+    if (!useThinking) delete genConfig.thinkingConfig;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemText }] },
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: genConfig,
+      }),
+    });
+    if (!res.ok) {
+      if (useThinking && res.status === 400) continue;
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const json = await res.json();
+    const parts = json?.candidates?.[0]?.content?.parts || [];
+    let raw = '';
+    for (const p of parts) {
+      if (!p.thought && p.text) raw = p.text.trim();
+    }
+    const map = parseCompactIndexedLinesLocal(raw);
+    if (map.size === 0) throw new Error('Invalid translation output');
+    return cues.map((c, idx) => ({ ...c, text: (map.get(idx) || c.text).trim() }));
   }
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemText }] },
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: genConfig,
-    }),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = await res.json();
-  const parts = json?.candidates?.[0]?.content?.parts || [];
-  let raw = '';
-  for (const p of parts) {
-    if (!p.thought && p.text) raw = p.text.trim();
-  }
-  const s = raw.indexOf('[');
-  const e = raw.lastIndexOf(']');
-  if (s < 0 || e <= s) throw new Error('Invalid JSON');
-  const arr = JSON.parse(raw.slice(s, e + 1));
-  const map = new Map();
-  arr.forEach((o, idx) => map.set(typeof o.i === 'number' ? o.i : idx, o.t));
-  return cues.map((c, idx) => ({ ...c, text: (map.get(idx) || c.text).trim() }));
+  throw new Error('Translation failed');
 }
 
 async function translateGoogleFreeSlice(cues, tl) {
@@ -1455,8 +1939,8 @@ async function decryptHlsSegmentIfNeeded(buf, keyInfo, seqNum, keyCache, signal)
  * Packs HLS media segments into clean ~28-second audio windows with 1-segment boundary overlap (~3-5s)
  * and discontinuity boundaries so sentences crossing edges are NEVER cut off and Gemini NEVER truncates!
  */
-export function buildHlsAudioWindows(segments, targetWindowSec = 28) {
-  const targetMs = Math.max(16, Math.min(55, targetWindowSec)) * 1000;
+export function buildHlsAudioWindows(segments, targetWindowSec = 68) {
+  const targetMs = Math.max(16, Math.min(95, targetWindowSec)) * 1000;
   const rawGroups = [];
   let curSegs = [];
   let curDur = 0;

@@ -115,7 +115,7 @@ export async function cloudLogin(username, password) {
     token: data.token,
     user: data.user,
     serverAiReady: Boolean(data.serverAiReady),
-    defaultModel: data.defaultModel || 'gemini-3-flash-preview',
+    defaultModel: data.defaultModel || 'gemini-flash-lite-latest',
     updatedAt: Date.now(),
   };
   saveCloudSession(session);
@@ -132,7 +132,7 @@ export async function cloudRegister({ username, password, displayName, inviteCod
     token: data.token,
     user: data.user,
     serverAiReady: Boolean(data.serverAiReady),
-    defaultModel: data.defaultModel || 'gemini-3-flash-preview',
+    defaultModel: data.defaultModel || 'gemini-flash-lite-latest',
     updatedAt: Date.now(),
   };
   saveCloudSession(session);
@@ -147,7 +147,7 @@ export async function cloudRefreshMe() {
     ...cur,
     user: data.user,
     serverAiReady: Boolean(data.serverAiReady),
-    defaultModel: data.defaultModel || cur.defaultModel || 'gemini-3-flash-preview',
+    defaultModel: data.defaultModel || cur.defaultModel || 'gemini-flash-lite-latest',
     updatedAt: Date.now(),
   };
   saveCloudSession(next);
@@ -180,7 +180,7 @@ export async function cloudUpdateProfile({
     token: data.token || cur.token,
     user: data.user || cur.user,
     serverAiReady: typeof data.serverAiReady === 'boolean' ? data.serverAiReady : cur.serverAiReady,
-    defaultModel: data.defaultModel || cur.defaultModel || 'gemini-2.5-flash',
+    defaultModel: data.defaultModel || cur.defaultModel || 'gemini-flash-lite-latest',
     updatedAt: Date.now(),
   };
   saveCloudSession(next);
@@ -322,16 +322,25 @@ export async function cloudSaveSubtitle({
   }
 }
 
-export async function cloudTranslateCueBatch({ cues, targetLang, model, movieContext = null }) {
+export async function cloudTranslateCueBatch({
+  cues,
+  targetLang,
+  model,
+  mode = 'hybrid',
+  costMode = 'economy',
+  movieContext = null,
+}) {
   const session = getCloudSession();
   if (!session?.token || !cues?.length) return null;
   const data = await apiFetch('/api/ai/translate', {
     method: 'POST',
     auth: true,
     body: {
+      mode,
+      costMode,
       texts: cues.map((c) => c.text),
       targetLang,
-      model: model || session.defaultModel || 'gemini-3-flash-preview',
+      model: model || session.defaultModel || 'gemini-flash-lite-latest',
       movieContext: movieContext || undefined,
     },
   });
@@ -341,7 +350,7 @@ export async function cloudTranslateCueBatch({ cues, targetLang, model, movieCon
   return cues.map((c, idx) => ({ ...c, text: (data.translated[idx] || c.text).trim() }));
 }
 
-export async function cloudPolishSubtitleBatch({ cues, targetLang, model, movieContext = null }) {
+export async function cloudPolishSubtitleBatch({ cues, targetLang, model, costMode = 'economy', movieContext = null }) {
   const session = getCloudSession();
   if (!session?.token || !cues?.length) return null;
   const data = await apiFetch('/api/ai/translate', {
@@ -349,9 +358,10 @@ export async function cloudPolishSubtitleBatch({ cues, targetLang, model, movieC
     auth: true,
     body: {
       mode: 'polish',
+      costMode,
       texts: cues.map((c) => c.text),
       targetLang,
-      model: model || session.defaultModel || 'gemini-2.5-flash',
+      model: model || session.defaultModel || 'gemini-flash-lite-latest',
       movieContext: movieContext || undefined,
     },
   });
@@ -365,9 +375,11 @@ export async function cloudTranscribeAudioChunk({
   audioBase64,
   mimeType = 'audio/webm',
   chunkStartOffsetMs = 0,
-  chunkDurationMs = 18000,
+  chunkDurationMs = 68000,
   targetLang = 'vi',
   model = '',
+  costMode = 'economy',
+  groqApiKey = '',
   movieContext = null,
   previousLines = [],
   retrySensitive = false,
@@ -383,11 +395,13 @@ export async function cloudTranscribeAudioChunk({
       chunkStartOffsetMs,
       chunkDurationMs,
       targetLang,
-      model: model || session.defaultModel || 'gemini-3-flash-preview',
-      preferTurboFlash: true,
+      costMode,
+      groqApiKey: groqApiKey || undefined,
+      model: model || session.defaultModel || 'gemini-flash-lite-latest',
+      preferTurboFlash: costMode !== 'full',
       retrySensitive: Boolean(retrySensitive),
       movieContext: movieContext || undefined,
-      previousLines: Array.isArray(previousLines) && previousLines.length ? previousLines.slice(-5) : undefined,
+      previousLines: Array.isArray(previousLines) && previousLines.length ? previousLines.slice(-4) : undefined,
     },
   });
 }

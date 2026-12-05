@@ -10,6 +10,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -126,70 +127,277 @@ class GeminiAudioSubtitleGenerator(
         private val KEY_URI_REGEX = Regex("""URI="([^"]+)"""")
         private val KEY_IV_REGEX = Regex("""IV=0x([0-9A-Fa-f]+)""")
 
+        @Volatile
+        var cachedLiveModels: List<String> = emptyList()
+
+        private const val EVERGREEN_LITE_ALIAS = "gemini-flash-lite-latest"
+        private const val EVERGREEN_FAST_ALIAS = "gemini-flash-latest"
+        private val ADTS_SAMPLE_RATES = intArrayOf(
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
+        )
+
+        fun classifyModelTier(modelId: String): String {
+            val low = modelId.trim().removePrefix("models/").lowercase()
+            if (!low.startsWith("gemini")) return "other"
+            if (low.contains("flash-lite") || Regex("""-lite\b""").containsMatchIn(low)) return "lite"
+            if (Regex("""\bpro\b|ultra|carbon|neon|argon|thinking""").containsMatchIn(low)) return "heavy"
+            if (Regex("""\bflash\b|hydrogen""").containsMatchIn(low)) return "fast"
+            return "other"
+        }
+
+        fun scoreModelFreshness(modelId: String): Int {
+            val low = modelId.trim().removePrefix("models/").lowercase()
+            if (low.endsWith("-latest")) return 1345
+            val m = Regex("""gemini-(\d+)(?:\.(\d+))?""").find(low)
+            val major = m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val minor = m?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val bonus = when {
+                low.contains("exp") || Regex("""-\d{3}$""").containsMatchIn(low) -> -4
+                low.contains("preview") -> 1
+                else -> 6
+            }
+            return 1000 + major * 100 + minor * 10 + bonus
+        }
+
+        private fun modelSupportsLegacyTemperature(cleanLower: String): Boolean {
+            if (cleanLower.isEmpty() || cleanLower.endsWith("-latest")) return false
+            val m = Regex("""^gemini-(\d+)(?:\.(\d+))?""").find(cleanLower) ?: return false
+            val major = m.groupValues[1].toIntOrNull() ?: 0
+            val minor = m.groupValues.getOrNull(2)?.toIntOrNull() ?: 0
+            if (major >= 4) return false
+            if (major == 3 && minor >= 5) return false
+            return true
+        }
+
         /**
-         * Builds a model-specific ultra-low-latency `generationConfig` JSON object:
-         * - Gemini 3 Flash / Flash-Lite (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`):
-         *   sets `thinkingConfig.thinkingLevel = "MINIMAL"` (avoids the slow default `HIGH` reasoning pass!).
-         * - Gemini 3 Pro (`gemini-3.1-pro-preview`):
-         *   sets `thinkingConfig.thinkingLevel = "LOW"` (lowest tier accepted by Gemini 3 Pro).
-         * - Gemini 2.5 Flash / Flash-Lite (`gemini-2.5-flash`):
-         *   sets `thinkingConfig.thinkingBudget = 0` (zero thinking tokens = instant output).
-         * - Gemini 2.5 Pro (`gemini-2.5-pro`):
-         *   sets `thinkingConfig.thinkingBudget = 128` (minimum bound accepted by Gemini 2.5 Pro).
-         * - Gemini 2.0 / non-thinking models: omits `thinkingConfig` cleanly.
+         * Builds a future-proof low-latency `generationConfig`:
+         * - Omits deprecated `temperature` on Gemini 3.5+, 4.x+, and `-latest` aliases.
+         * - Enforces `thinkingLevel = "MINIMAL"` on Gemini 3+/4+ Flash/Lite/Hydrogen and `"LOW"` on Pro/Carbon/Neon.
+         * - Enforces `thinkingBudget = 0` on Gemini 2.5 Flash/Lite and `128` on 2.5 Pro.
          */
         fun buildLowLatencyGenerationConfig(
             modelId: String,
             temperature: Double = 0.15,
-            includeThinkingConfig: Boolean = true
+            includeThinkingConfig: Boolean = true,
+            jsonOutput: Boolean = true
         ): JSONObject {
+            val clean = modelId.trim().removePrefix("models/").lowercase()
             val cfg = JSONObject()
-                .put("temperature", temperature)
-                .put("responseMimeType", "application/json")
+            if (modelSupportsLegacyTemperature(clean)) {
+                cfg.put("temperature", temperature)
+            }
+            if (jsonOutput) {
+                cfg.put("responseMimeType", "application/json")
+            }
             if (!includeThinkingConfig) return cfg
 
-            val clean = modelId.trim().removePrefix("models/").lowercase()
+            val tier = classifyModelTier(clean)
+            val major = Regex("""^gemini-(\d+)""").find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             when {
-                clean.startsWith("gemini-3") && clean.contains("flash") -> {
-                    cfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-                }
-                clean.startsWith("gemini-3") -> {
-                    cfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
-                }
-                clean.startsWith("gemini-2.5") && clean.contains("flash") -> {
-                    cfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                major >= 3 -> {
+                    cfg.put("thinkingConfig", JSONObject().put("thinkingLevel", if (tier == "heavy") "LOW" else "MINIMAL"))
                 }
                 clean.startsWith("gemini-2.5") -> {
-                    cfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 128))
+                    cfg.put("thinkingConfig", JSONObject().put("thinkingBudget", if (tier == "heavy") 128 else 0))
                 }
             }
             return cfg
         }
 
         /**
-         * Builds an ordered model fallback chain. When `preferTurboFlash` is true (used for the
-         * blocking 30-second opening micro-sprint so playback starts in ~3 seconds), routes through
-         * a fast Flash model first if the user selected a heavy Pro model.
+         * Dynamically resolves an ordered fallback chain from live `/v1beta/models` without hardcoding
+         * obsolete version numbers (`2.0-flash` / `2.5-flash`).
+         * In `economyMode = true`, strictly prioritizes live `lite` -> `fast` models and blocks `heavy` Pro models.
          */
         fun buildFastModelChain(
             preferredModelId: String,
-            preferTurboFlash: Boolean = false
+            preferTurboFlash: Boolean = false,
+            economyMode: Boolean = false,
+            liveModels: List<String> = cachedLiveModels
         ): List<String> {
-            val preferred = preferredModelId.trim().removePrefix("models/").ifBlank { "gemini-3-flash-preview" }
-            return if (preferTurboFlash && preferred.contains("pro", ignoreCase = true)) {
-                linkedSetOf(
-                    "gemini-3-flash-preview",
-                    "gemini-2.5-flash",
-                    preferred,
-                    "gemini-2.0-flash"
-                ).toList()
+            val preferred = preferredModelId.trim().removePrefix("models/").ifBlank { EVERGREEN_LITE_ALIAS }
+            val validLive = liveModels
+                .map { it.trim().removePrefix("models/") }
+                .filter { id ->
+                    val low = id.lowercase()
+                    low.startsWith("gemini") &&
+                        !low.contains("embedding") &&
+                        !low.contains("imagen") &&
+                        !low.contains("veo") &&
+                        !low.contains("tts") &&
+                        !low.contains("image") &&
+                        !low.contains("live")
+                }
+            val liveLite = validLive.filter { classifyModelTier(it) == "lite" }.sortedByDescending { scoreModelFreshness(it) }
+            val liveFast = validLive.filter { classifyModelTier(it) == "fast" }.sortedByDescending { scoreModelFreshness(it) }
+            val prefTier = classifyModelTier(preferred)
+
+            val ordered = LinkedHashSet<String>()
+            if (economyMode) {
+                if (prefTier == "lite") ordered.add(preferred)
+                ordered.addAll(liveLite)
+                if (prefTier == "fast") ordered.add(preferred)
+                ordered.addAll(liveFast)
+                ordered.add(EVERGREEN_LITE_ALIAS)
+                ordered.add(EVERGREEN_FAST_ALIAS)
+            } else if (preferTurboFlash && prefTier == "heavy") {
+                if (liveFast.isNotEmpty() || liveLite.isNotEmpty()) {
+                    ordered.addAll(liveFast)
+                    ordered.addAll(liveLite)
+                } else {
+                    ordered.add("gemini-3-flash-preview")
+                }
+                ordered.add(preferred)
+                ordered.add(EVERGREEN_FAST_ALIAS)
+                ordered.add(EVERGREEN_LITE_ALIAS)
             } else {
-                linkedSetOf(
-                    preferred,
-                    "gemini-2.5-flash",
-                    "gemini-2.0-flash"
-                ).toList()
+                ordered.add(preferred)
+                ordered.addAll(liveFast)
+                ordered.addAll(liveLite)
+                ordered.add(EVERGREEN_FAST_ALIAS)
+                ordered.add(EVERGREEN_LITE_ALIAS)
             }
+            return ordered.take(4)
+        }
+
+        /**
+         * Lossless pure-Kotlin ADTS AAC -> ISO-BMFF (.m4a / audio/mp4) muxer (<2ms on Android/Smart TV).
+         * Allows raw HLS MPEG-TS demuxed AAC chunks to be sent directly to Groq Whisper (`whisper-large-v3-turbo`).
+         */
+        fun wrapAdtsToM4a(adtsBytes: ByteArray): ByteArray? {
+            if (adtsBytes.size < 16) return null
+            val rawFrames = ArrayList<ByteArray>(512)
+            var totalRawBytes = 0
+            var totalSamples = 0
+            var aot = 2
+            var sfIdx = 4
+            var chCfg = 2
+            var locked = false
+            var pos = 0
+            val len = adtsBytes.size
+
+            while (pos + 7 <= len) {
+                if (pos + 10 <= len &&
+                    adtsBytes[pos] == 0x49.toByte() &&
+                    adtsBytes[pos + 1] == 0x44.toByte() &&
+                    adtsBytes[pos + 2] == 0x33.toByte()
+                ) {
+                    val id3Size = ((adtsBytes[pos + 6].toInt() and 0x7F) shl 21) or
+                        ((adtsBytes[pos + 7].toInt() and 0x7F) shl 14) or
+                        ((adtsBytes[pos + 8].toInt() and 0x7F) shl 7) or
+                        (adtsBytes[pos + 9].toInt() and 0x7F)
+                    pos += 10 + id3Size
+                    continue
+                }
+                if (adtsBytes[pos] != 0xFF.toByte() || (adtsBytes[pos + 1].toInt() and 0xF6) != 0xF0) {
+                    pos++
+                    continue
+                }
+                val hdrLen = if ((adtsBytes[pos + 1].toInt() and 0x01) != 0) 7 else 9
+                val b2 = adtsBytes[pos + 2].toInt() and 0xFF
+                val b3 = adtsBytes[pos + 3].toInt() and 0xFF
+                val b4 = adtsBytes[pos + 4].toInt() and 0xFF
+                val b5 = adtsBytes[pos + 5].toInt() and 0xFF
+                val b6 = adtsBytes[pos + 6].toInt() and 0xFF
+
+                val fAot = ((b2 ushr 6) and 0x03) + 1
+                val fSf = (b2 ushr 2) and 0x0F
+                val fCh = ((b2 and 0x01) shl 2) or ((b3 ushr 6) and 0x03)
+                val fLen = ((b3 and 0x03) shl 11) or (b4 shl 3) or ((b5 ushr 5) and 0x07)
+
+                if (fSf >= ADTS_SAMPLE_RATES.size || fLen <= hdrLen || fLen > 8192 || pos + fLen > len) {
+                    pos++
+                    continue
+                }
+                if (!locked) {
+                    aot = if (fAot > 0) fAot else 2
+                    sfIdx = fSf
+                    chCfg = if (fCh > 0) fCh else 2
+                    locked = true
+                }
+                val unit = adtsBytes.copyOfRange(pos + hdrLen, pos + fLen)
+                if (unit.isNotEmpty()) {
+                    rawFrames.add(unit)
+                    totalRawBytes += unit.size
+                    totalSamples += ((b6 and 0x03) + 1) * 1024
+                }
+                pos += fLen
+            }
+            if (rawFrames.isEmpty() || totalRawBytes == 0) return null
+
+            fun box(type: String, vararg parts: ByteArray): ByteArray {
+                val total = 8 + parts.sumOf { it.size }
+                val bb = ByteBuffer.allocate(total)
+                bb.putInt(total)
+                bb.put(type.toByteArray(Charsets.US_ASCII), 0, 4)
+                for (p in parts) bb.put(p)
+                return bb.array()
+            }
+            fun fullBox(type: String, ver: Int, flags: Int, vararg parts: ByteArray): ByteArray {
+                val vf = byteArrayOf(
+                    (ver and 0xFF).toByte(),
+                    ((flags ushr 16) and 0xFF).toByte(),
+                    ((flags ushr 8) and 0xFF).toByte(),
+                    (flags and 0xFF).toByte()
+                )
+                return box(type, vf, *parts)
+            }
+            fun u32(v: Int): ByteArray = ByteBuffer.allocate(4).putInt(v).array()
+            fun u16(v: Int): ByteArray = ByteBuffer.allocate(2).putShort(v.toShort()).array()
+
+            val sr = ADTS_SAMPLE_RATES[sfIdx]
+            val count = rawFrames.size
+            val asc0 = (((aot and 0x1F) shl 3) or ((sfIdx ushr 1) and 0x07)).toByte()
+            val asc1 = (((sfIdx and 0x01) shl 7) or ((chCfg and 0x0F) shl 3)).toByte()
+
+            val ftyp = box(
+                "ftyp",
+                "M4A ".toByteArray(Charsets.US_ASCII),
+                u32(0),
+                "M4A ".toByteArray(Charsets.US_ASCII),
+                "mp42".toByteArray(Charsets.US_ASCII),
+                "isom".toByteArray(Charsets.US_ASCII)
+            )
+            val matrix = ByteBuffer.allocate(36)
+                .putInt(0x00010000).putInt(0).putInt(0)
+                .putInt(0).putInt(0x00010000).putInt(0)
+                .putInt(0).putInt(0).putInt(0x40000000)
+                .array()
+
+            val mvhd = fullBox("mvhd", 0, 0, u32(0), u32(0), u32(sr), u32(totalSamples), u32(0x00010000), u16(0x0100), ByteArray(10), matrix, ByteArray(24), u32(2))
+            val tkhd = fullBox("tkhd", 0, 7, u32(0), u32(0), u32(1), u32(0), u32(totalSamples), ByteArray(8), u16(0), u16(0), u16(0x0100), u16(0), matrix, u32(0), u32(0))
+            val mdhd = fullBox("mdhd", 0, 0, u32(0), u32(0), u32(sr), u32(totalSamples), u16(0x55C4), u16(0))
+            val hdlr = fullBox("hdlr", 0, 0, u32(0), "soun".toByteArray(Charsets.US_ASCII), ByteArray(12), "SoundHandler\u0000".toByteArray(Charsets.US_ASCII))
+            val smhd = fullBox("smhd", 0, 0, u16(0), u16(0))
+            val dinf = box("dinf", fullBox("dref", 0, 0, u32(1), fullBox("url ", 0, 1)))
+            val esds = fullBox(
+                "esds", 0, 0,
+                byteArrayOf(0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x20, 0x00),
+                u32(192000), u32(128000),
+                byteArrayOf(0x05, 0x02, asc0, asc1, 0x06, 0x01, 0x02)
+            )
+            val mp4a = box("mp4a", ByteArray(6), u16(1), ByteArray(8), u16(chCfg), u16(16), u16(0), u16(0), u32(minOf(65535, sr) shl 16), esds)
+            val stsd = fullBox("stsd", 0, 0, u32(1), mp4a)
+            val stts = fullBox("stts", 0, 0, u32(1), u32(count), u32((totalSamples / count).coerceAtLeast(1024)))
+            val stsc = fullBox("stsc", 0, 0, u32(1), u32(1), u32(count), u32(1))
+            val szBb = ByteBuffer.allocate(count * 4)
+            rawFrames.forEach { szBb.putInt(it.size) }
+            val stsz = fullBox("stsz", 0, 0, u32(0), u32(count), szBb.array())
+
+            fun buildMoov(chunkOff: Int): ByteArray {
+                val stco = fullBox("stco", 0, 0, u32(1), u32(chunkOff))
+                return box("moov", mvhd, box("trak", tkhd, box("mdia", mdhd, hdlr, box("minf", smhd, dinf, box("stbl", stsd, stts, stsc, stsz, stco)))))
+            }
+            val dry = buildMoov(0)
+            val moov = buildMoov(ftyp.size + dry.size + 8)
+            val mdatHeader = ByteBuffer.allocate(8).putInt(8 + totalRawBytes).put("mdat".toByteArray(Charsets.US_ASCII)).array()
+
+            val out = ByteArrayOutputStream(ftyp.size + moov.size + 8 + totalRawBytes)
+            out.write(ftyp)
+            out.write(moov)
+            out.write(mdatHeader)
+            rawFrames.forEach { out.write(it) }
+            return out.toByteArray()
         }
 
         /**
@@ -338,6 +546,8 @@ class GeminiAudioSubtitleGenerator(
                         lower.contains("imagen") ||
                         lower.contains("veo") ||
                         lower.contains("tts") ||
+                        lower.contains("image") ||
+                        lower.contains("live") ||
                         lower.contains("aqa")
                     ) {
                         continue
@@ -348,26 +558,24 @@ class GeminiAudioSubtitleGenerator(
                     }
                 }
 
-                models.sortedWith(
-                    compareByDescending<String> { modelVersionRank(it) }
-                        .thenBy { if (it.contains("flash")) 0 else 1 }
+                val sorted = models.sortedWith(
+                    compareByDescending<String> { scoreModelFreshness(it) }
+                        .thenBy {
+                            when (classifyModelTier(it)) {
+                                "lite" -> 0
+                                "fast" -> 1
+                                else -> 2
+                            }
+                        }
                         .thenBy { it }
                 )
+                if (sorted.isNotEmpty()) {
+                    cachedLiveModels = sorted
+                }
+                sorted
             }
         } catch (_: Exception) {
             emptyList()
-        }
-    }
-
-    private fun modelVersionRank(modelId: String): Int {
-        val lower = modelId.lowercase()
-        return when {
-            lower.startsWith("gemini-3.5") -> 350
-            lower.startsWith("gemini-3.1") -> 310
-            lower.startsWith("gemini-3") -> 300
-            lower.startsWith("gemini-2.5") -> 250
-            lower.startsWith("gemini-2.0") -> 200
-            else -> 100
         }
     }
 
@@ -435,8 +643,11 @@ class GeminiAudioSubtitleGenerator(
     ): Result<ChunkSubtitleResult> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanKey = apiKey.trim()
-            require(cleanKey.isNotEmpty() || CloudSyncClient.canUseServerAi()) { "Chưa có Gemini API Key hoặc NKI Cloud" }
-            val cleanModel = modelId.trim().removePrefix("models/").ifBlank { "gemini-3-flash-preview" }
+            val localGroq = CloudSyncClient.localGroqApiKey.trim()
+            require(cleanKey.isNotEmpty() || localGroq.length >= 15 || CloudSyncClient.canUseServerAi()) {
+                "Chưa có Gemini/Groq API Key hoặc NKI Cloud"
+            }
+            val cleanModel = modelId.trim().removePrefix("models/").ifBlank { EVERGREEN_LITE_ALIAS }
             val langNorm = SubtitleLanguageCatalog.normalizeCode(targetLangCode)
                 .replace(Regex("[^A-Za-z0-9_-]"), "_")
 
@@ -634,7 +845,7 @@ class GeminiAudioSubtitleGenerator(
         extracted
     }
 
-    private fun callGeminiMultimodalForThaiSubtitles(
+    private suspend fun callGeminiMultimodalForThaiSubtitles(
         audioBytes: ByteArray,
         mimeType: String,
         chunkStartOffsetMs: Long,
@@ -647,7 +858,7 @@ class GeminiAudioSubtitleGenerator(
         retrySensitive: Boolean = false
     ): List<SubtitleCue> {
         val base64Audio = encodeBase64(audioBytes)
-        // Route via centralized NKI Cloud AI Proxy when signed in (ZERO Gemini API Key needed on phone/TV!)
+        // Route via centralized NKI Cloud AI Proxy when signed in (uses Server Groq Whisper + Dynamic Flash-Lite!)
         if (CloudSyncClient.canUseServerAi()) {
             val cloudCues = CloudSyncClient.transcribeAudioViaCloudSync(
                 audioBase64 = base64Audio,
@@ -663,28 +874,47 @@ class GeminiAudioSubtitleGenerator(
             if (cloudCues != null) {
                 return cloudCues
             }
-            if (apiKey.isBlank()) {
+            if (apiKey.isBlank() && CloudSyncClient.localGroqApiKey.trim().length < 15) {
                 error("NKI Cloud AI audio proxy unavailable")
+            }
+        }
+
+        // Gói 2 Direct on Android/Smart TV: Groq Whisper Large-v3-Turbo + Hybrid Translation (~98% cheaper!)
+        val localGroqKey = CloudSyncClient.localGroqApiKey.trim()
+        if (localGroqKey.length >= 15 && CloudSyncClient.subCostMode != "full") {
+            val whisperCues = runCatching {
+                transcribeWithGroqWhisperDirect(
+                    audioBytes = audioBytes,
+                    mimeType = mimeType,
+                    chunkStartOffsetMs = chunkStartOffsetMs,
+                    chunkDurationMs = chunkDurationMs,
+                    targetLangCode = targetLangCode,
+                    groqApiKey = localGroqKey,
+                    geminiApiKey = apiKey,
+                    geminiModelId = modelId
+                )
+            }.getOrNull()
+            if (whisperCues != null) {
+                return whisperCues
+            }
+            if (apiKey.isBlank()) {
+                error("Groq Whisper transcription failed")
             }
         }
 
         val durationSec = "%.1f".format(chunkDurationMs / 1000.0)
         val langSpec = SubtitleLanguageCatalog.resolve(targetLangCode)
         val continuityBlock = if (previousLines.isNotEmpty()) {
-            val linesStr = previousLines.takeLast(5).mapIndexed { i, t -> "  - ${i + 1}: \"${t.take(120)}\"" }.joinToString("\n")
-            "\nPreceding dialogue right before 0.0s (CONTEXT ONLY for consistent pronouns/names — DO NOT repeat):\n$linesStr"
+            val linesStr = previousLines.takeLast(4).joinToString("\n") { "- ${it.take(110)}" }
+            "\nPreceding dialogue before 0.0s (CONTEXT ONLY — DO NOT repeat):\n$linesStr"
         } else ""
         val sensitivityLine = if (retrySensitive) {
-            "\nIMPORTANT RECOVERY: Capture EVERY audible spoken sentence across 0.0s..${durationSec}s even if soft or over music."
+            "\nCapture ALL audible speech across 0.0s..${durationSec}s."
         } else ""
         val prompt = """
-            Universal cinema subtitle creator: listen to this $durationSec-second movie audio clip (starts at 0.0s).
-            Transcribe ALL spoken dialogue (from ANY spoken language) directly into ${langSpec.geminiInstructionName}.$sensitivityLine$continuityBlock
-            Rules:
-            - "s" and "e" = float seconds relative to 0.0 of this clip (0.0 <= s < e <= $durationSec), 1.1s-4.6s per cue, max ~76 chars.
-            - Keep pronouns, honorifics & names consistent with preceding dialogue.
-            - Skip music/silence; if no speech, return []. NEVER output "Thanks for watching" / "Subscribe".
-            Return ONLY JSON array: [{"s":1.2,"e":3.6,"t":"translated subtitle text in ${langSpec.nativeLabel}"}]
+            Clip: 0.0s to ${durationSec}s. Translate ALL spoken dialogue directly into ${langSpec.geminiInstructionName}.$sensitivityLine$continuityBlock
+            Output ONLY plain lines in exact pipe format: startSec|endSec|translated subtitle in ${langSpec.nativeLabel}
+            If 100% silence/music/SFX with zero speech, output: NONE
         """.trimIndent()
 
         val inlineData = JSONObject()
@@ -702,15 +932,14 @@ class GeminiAudioSubtitleGenerator(
 
         val candidateModels = buildFastModelChain(
             preferredModelId = modelId,
-            preferTurboFlash = preferTurboFlash
+            preferTurboFlash = preferTurboFlash,
+            economyMode = CloudSyncClient.subCostMode != "full"
         )
 
         var lastErrorMsg = "Không kết nối được Gemini API"
         for ((attemptIdx, activeModel) in candidateModels.withIndex()) {
             val url = "https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent?key=$apiKey"
 
-            // First try with low-latency thinkingConfig; if a custom/future model rejects thinkingConfig (400),
-            // immediately retry the same model once without thinkingConfig!
             for (useThinkingCfg in listOf(true, false)) {
                 val payload = JSONObject()
                     .put("contents", contentsArray)
@@ -719,7 +948,8 @@ class GeminiAudioSubtitleGenerator(
                         buildLowLatencyGenerationConfig(
                             modelId = activeModel,
                             temperature = 0.15,
-                            includeThinkingConfig = useThinkingCfg
+                            includeThinkingConfig = useThinkingCfg,
+                            jsonOutput = false
                         )
                     )
 
@@ -792,13 +1022,105 @@ class GeminiAudioSubtitleGenerator(
         error(lastErrorMsg)
     }
 
+    private suspend fun transcribeWithGroqWhisperDirect(
+        audioBytes: ByteArray,
+        mimeType: String,
+        chunkStartOffsetMs: Long,
+        chunkDurationMs: Long,
+        targetLangCode: String,
+        groqApiKey: String,
+        geminiApiKey: String,
+        geminiModelId: String
+    ): List<SubtitleCue> {
+        val isAac = mimeType.contains("aac", ignoreCase = true) ||
+            (audioBytes.size >= 2 && audioBytes[0] == 0xFF.toByte() && (audioBytes[1].toInt() and 0xF6) == 0xF0)
+        val uploadBytes = if (isAac) wrapAdtsToM4a(audioBytes) ?: return emptyList() else audioBytes
+        val finalMime = if (isAac) "audio/mp4" else mimeType
+        val ext = if (isAac || finalMime.contains("mp4")) "m4a" else if (finalMime.contains("mpeg")) "mp3" else "webm"
+
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", "chunk.$ext", uploadBytes.toRequestBody(finalMime.toMediaType()))
+            .addFormDataPart("model", "whisper-large-v3-turbo")
+            .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("temperature", "0")
+            .build()
+
+        val req = Request.Builder()
+            .url("https://api.groq.com/openai/v1/audio/transcriptions")
+            .header("Authorization", "Bearer $groqApiKey")
+            .post(multipart)
+            .build()
+
+        val rawCues = ArrayList<SubtitleCue>()
+        val maxRelMs = chunkDurationMs + 5_000L
+        geminiClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Groq Whisper HTTP ${resp.code}")
+            val root = JSONObject(resp.body?.string().orEmpty())
+            val segs = root.optJSONArray("segments") ?: JSONArray()
+            for (i in 0 until segs.length()) {
+                val s = segs.optJSONObject(i) ?: continue
+                val text = s.optString("text").trim()
+                if (text.isEmpty()) continue
+                val nsp = s.optDouble("no_speech_prob", 0.0)
+                val alp = s.optDouble("avg_logprob", -0.25)
+                val cr = s.optDouble("compression_ratio", 1.0)
+                if (nsp > 0.82 || (nsp > 0.62 && alp < -0.75) || cr > 2.65) continue
+                val sSec = s.optDouble("start", 0.0)
+                val eSec = s.optDouble("end", sSec + 2.2)
+                val relStart = (sSec * 1000.0).toLong().coerceIn(0L, maxRelMs)
+                val relEnd = (eSec * 1000.0).toLong().coerceIn(relStart + 550L, maxRelMs + 2_000L)
+                rawCues.add(SubtitleCue(rawCues.size + 1, chunkStartOffsetMs + relStart, chunkStartOffsetMs + relEnd, text))
+            }
+        }
+        if (rawCues.isEmpty()) return emptyList()
+        val translator = SubtitleTranslator(cacheDir)
+        val mode = if (geminiApiKey.isNotBlank() && CloudSyncClient.subCostMode != "free") {
+            com.phyll.filmhub.model.TranslationEngineMode.GEMINI_AI
+        } else {
+            com.phyll.filmhub.model.TranslationEngineMode.FAST_FREE
+        }
+        return translator.translateCueBatch(rawCues, targetLangCode, mode, geminiApiKey, geminiModelId)
+    }
+
     private fun parseGeminiCueOutput(
         cleaned: String,
         chunkStartOffsetMs: Long,
         chunkDurationMs: Long
     ): List<SubtitleCue> {
+        if (cleaned.isBlank() || cleaned.equals("NONE", ignoreCase = true) || cleaned == "[]") {
+            return emptyList()
+        }
         val cues = ArrayList<SubtitleCue>()
         val maxRelMs = chunkDurationMs + 5_000L
+
+        // 1. Compact pipe-delimited format: `startSec|endSec|subtitle text`
+        for (rawLine in cleaned.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.equals("NONE", ignoreCase = true)) continue
+            val p1 = line.indexOf('|')
+            val p2 = if (p1 > 0) line.indexOf('|', p1 + 1) else -1
+            if (p1 > 0 && p2 > p1) {
+                val sSec = parseFlexibleSeconds(line.substring(0, p1).trim())
+                val eSec = parseFlexibleSeconds(line.substring(p1 + 1, p2).trim())
+                val text = line.substring(p2 + 1).trim()
+                if (sSec != null && text.isNotEmpty()) {
+                    val relStartMs = (sSec * 1000.0).toLong().coerceIn(0L, maxRelMs)
+                    val relEndMs = ((eSec ?: (sSec + 2.4)) * 1000.0).toLong().coerceIn(relStartMs + 400L, maxRelMs + 2_000L)
+                    cues.add(
+                        SubtitleCue(
+                            id = cues.size + 1,
+                            startMs = chunkStartOffsetMs + relStartMs,
+                            endMs = chunkStartOffsetMs + relEndMs,
+                            text = text
+                        )
+                    )
+                }
+            }
+        }
+        if (cues.isNotEmpty()) {
+            return normalizeGeneratedCues(cues)
+        }
 
         // 1. Primary JSON array format: [{"s": 1.2, "e": 3.8, "t": "..."}]
         val jsonStart = cleaned.indexOf('[')

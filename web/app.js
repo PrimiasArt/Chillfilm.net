@@ -21,8 +21,8 @@ import {
   findMissingAudioGapWindows,
   extractHlsWindowAdtsBase64,
   downloadSrtFile,
-} from './subtitles.js?v=25';
-import { UI_LANGUAGES, resolveUiLang, t } from './i18n.js?v=16';
+} from './subtitles.js?v=27';
+import { UI_LANGUAGES, resolveUiLang, t } from './i18n.js?v=27';
 import {
   normalizeMovieSlug,
   normalizeEpisodeKey,
@@ -96,6 +96,7 @@ const SVG_ICONS = {
 const CATEGORIES = [
   { id: 'hot', label: 'Trending', url: `${PHIM_API}/danh-sach/phim-moi-cap-nhat-v3?page=1` },
   { id: 'crawled', label: '🤖 Auto-Crawled', browse: { category: 'crawled' } },
+  { id: 'nguonc', label: '🌐 NguonC Cinema', browse: { category: 'nguonc' } },
   { id: 'phim-le', label: 'Movies', browse: { category: 'phim-le' }, url: `${PHIM_API}/v1/api/danh-sach/phim-le?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
   { id: 'phim-bo', label: 'TV Series', browse: { category: 'phim-bo' }, url: `${PHIM_API}/v1/api/danh-sach/phim-bo?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
   { id: 'hoat-hinh', label: 'Animation', browse: { category: 'hoat-hinh' }, url: `${PHIM_API}/v1/api/danh-sach/hoat-hinh?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
@@ -105,6 +106,7 @@ const CATEGORIES = [
   { id: 'thai-lan', label: 'Thai', browse: { country: 'thai-lan' }, url: `${PHIM_API}/v1/api/quoc-gia/thai-lan?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
   { id: 'nhat-ban', label: 'Japanese', browse: { country: 'nhat-ban' }, url: `${PHIM_API}/v1/api/quoc-gia/nhat-ban?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
   { id: 'archive', label: '🏛 World Archive', browse: { category: 'archive' } },
+  { id: 'wikimedia', label: '🎬 Public Cinema', browse: { category: 'wikimedia' } },
   { id: 'iptv', label: '📺 Live Cinema', browse: { category: 'iptv' } },
 ];
 
@@ -130,8 +132,10 @@ const DEFAULT_PREFS = {
   ambientGlow: true,
   nightAudio: false,
   preferredQuality: 'auto',
+  subCostMode: 'economy',
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  groqApiKey: '',
+  geminiModel: 'gemini-flash-lite-latest',
   tvIp: '',
 };
 
@@ -273,6 +277,7 @@ const state = {
   modelsLoading: false,
   adminGlobalModel: '',
   globalCountries: [],
+  sourceDirectory: [],
   crawlerStatus: null,
   // V14 Super-Upgrade Pack (#1-#11)
   cloudSubSlugs: new Set(),
@@ -332,6 +337,7 @@ function saveCachedHomeFeed(feed) {
       cloudSubSlugs: Array.isArray(feed.cloudSubSlugs) ? feed.cloudSubSlugs.slice(0, 300) : [],
       latestEpisodeMap: feed.latestEpisodeMap || {},
       countries: Array.isArray(feed.countries) ? feed.countries : [],
+      sourceDirectory: Array.isArray(feed.sourceDirectory) ? feed.sourceDirectory : [],
       heroMovies: Array.isArray(feed.heroMovies) ? feed.heroMovies.slice(0, 6) : [],
       rows: feed.rows.slice(0, 14).map((r) => ({
         id: r.id,
@@ -397,7 +403,8 @@ function renderDetailOptimisticShell(movieObj) {
   $('topbar')?.classList.add('solid');
   const dv = $('detailView');
   dv.classList.add('active');
-  const dispTitle = getDisplayTitle(movieObj) || movieObj.slug || 'ChillFilm';
+  const origTitle = getOriginalTitle(movieObj) || movieObj.slug || 'ChillFilm';
+  const subInfo = getTranslatedUiTitleInfo(movieObj);
   const posterSrc = movieObj.poster || './assets/icon-192.png?v=2';
   const lang = resolveLanguage(state.prefs.primaryLang);
   dv.innerHTML = `
@@ -405,13 +412,14 @@ function renderDetailOptimisticShell(movieObj) {
       <button class="btn-glass" id="detailBackBtn">${escapeHtml(tr('backToCatalog'))}</button>
     </div>
     <div class="detail-hero">
-      <img class="detail-poster" src="${escapeHtml(posterSrc)}" alt="${escapeHtml(dispTitle)}" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='./assets/icon-192.png?v=2';}" />
+      <img class="detail-poster" src="${escapeHtml(posterSrc)}" alt="${escapeHtml(origTitle)}" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='./assets/icon-192.png?v=2';}" />
       <div style="display:flex;flex-direction:column;gap:10px;min-width:0;flex:1;">
         <div class="hero-meta">
           <span class="badge-ai">AI SUB (${lang.badge})</span>
           <span style="font-size:12px;color:#b3b3b3;font-weight:700;">${escapeHtml(movieObj.year || '')} • ${escapeHtml(movieObj.episode_current || movieObj.quality || 'HD')}</span>
         </div>
-        <h2 style="font-size:clamp(20px,3.2vw,32px);font-weight:900;">${escapeHtml(dispTitle)}</h2>
+        <h2 style="font-size:clamp(20px,3.2vw,32px);font-weight:900;">${escapeHtml(origTitle)}</h2>
+        <div class="detail-translated-title" ${subInfo.pendingSeed ? `data-trans-sub-src="${escapeHtml(subInfo.pendingSeed)}" data-orig-title="${escapeHtml(origTitle)}"` : ''}>${escapeHtml(subInfo.text)}</div>
         <div class="shimmer-box" style="height:14px;width:92%;"></div>
         <div class="shimmer-box" style="height:14px;width:74%;"></div>
         <div style="display:flex;gap:10px;margin-top:8px;">
@@ -701,13 +709,222 @@ const tr = (key, vars) => t(state.prefs.uiLang, key, vars);
 
 const MY_LIST_STORAGE_KEY = 'chillfilm_nki_mylist_v1';
 const MY_LIST_TOMBSTONES_KEY = 'chillfilm_nki_mylist_tombstones_v1';
+const TITLE_TRANS_STORAGE_KEY = 'chillfilm_nki_title_trans_v1';
+
+const RE_VI_CHARS = /[àáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ]/i;
+const RE_CJK_OR_THAI_CHARS = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u0e00-\u0e7f]/;
+
+const _titleTransCache = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TITLE_TRANS_STORAGE_KEY) || '{}');
+    return new Map(Object.entries(raw && typeof raw === 'object' ? raw : {}));
+  } catch {
+    return new Map();
+  }
+})();
+const _titleTransInFlight = new Set();
+let _titleTransTimer = null;
+let _titleTransPersistTimer = null;
+
+function persistTitleTransCacheSoon() {
+  clearTimeout(_titleTransPersistTimer);
+  _titleTransPersistTimer = setTimeout(() => {
+    try {
+      const entries = [..._titleTransCache.entries()].slice(-1400);
+      localStorage.setItem(TITLE_TRANS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch { /* ignore quota */ }
+  }, 450);
+}
+
+function isBogusOriginTitle(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (/^world public cinema$/i.test(s)) return true;
+  if (!/\s/.test(s) && /^[a-z0-9_-]{6,}$/.test(s)) return true;
+  return false;
+}
+
+function stripRedundantParenOrigin(title, orig) {
+  let clean = String(title || '').trim();
+  const o = String(orig || '').trim();
+  if (!clean) return '';
+  if (o && clean.length > o.length + 2) {
+    const esc = o.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    clean = clean.replace(new RegExp(`\\s*\\(\\s*${esc}\\s*\\)\\s*$`, 'i'), '').trim();
+  }
+  return clean || String(title || '').trim();
+}
+
+function isSameMovieTitle(a, b) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const na = norm(a);
+  const nb = norm(b);
+  if (!na || !nb) return false;
+  return na === nb;
+}
+
+/**
+ * Primary title across all ChillFilm UI surfaces = Original Movie Title (`Tên gốc`).
+ */
+function getOriginalTitle(movie) {
+  if (!movie) return '';
+  if (movie.nameOrig && !isBogusOriginTitle(movie.nameOrig)) {
+    return String(movie.nameOrig).trim();
+  }
+  if (movie.source === 'archive' || movie.source === 'direct') {
+    return String(movie.name || movie.origin_name || movie.slug || '').trim();
+  }
+  const isVn = Array.isArray(movie.countries) && movie.countries.some((c) => /việt nam|vietnam/i.test(String(c)));
+  const rawOrig = String(movie.origin_name || '').trim();
+  const rawName = stripRedundantParenOrigin(movie.name || '', rawOrig);
+  if (isVn && rawName) return rawName;
+  if (rawOrig && !isBogusOriginTitle(rawOrig)) return rawOrig;
+  return rawName || String(movie.nameEn || movie.nameVi || movie.slug || '').trim();
+}
+
+/**
+ * Secondary subtitle underneath the Original Title = Movie Title translated into the active UI language (`EN/VI/TH/ZH/KO`).
+ */
+function getTranslatedUiTitleInfo(movie, uiOverride = null) {
+  if (!movie) return { text: '', pendingSeed: '' };
+  const ui = resolveUiLang(uiOverride || state.prefs.uiLang);
+  const orig = getOriginalTitle(movie);
+  if (!orig || movie.source === 'direct' || movie.type === 'live') {
+    return { text: '', pendingSeed: '' };
+  }
+
+  let direct = '';
+  const rawName = stripRedundantParenOrigin(movie.name || '', orig);
+  if (ui === 'vi') {
+    direct = String(movie.nameVi || '').trim();
+    if (!direct && (RE_VI_CHARS.test(rawName) || ['phimapi', 'phimapi_custom', 'nguonc'].includes(movie.source || 'phimapi'))) {
+      direct = rawName;
+    }
+  } else if (ui === 'en') {
+    direct = String(movie.nameEn || '').trim();
+    if (!direct && !RE_VI_CHARS.test(orig) && !RE_CJK_OR_THAI_CHARS.test(orig)) {
+      return { text: '', pendingSeed: '' };
+    }
+  } else if (ui === 'th') {
+    direct = String(movie.nameTh || '').trim();
+    if (!direct && /[\u0e00-\u0e7f]/.test(orig)) {
+      return { text: '', pendingSeed: '' };
+    }
+  } else if (ui === 'zh') {
+    direct = String(movie.nameZh || '').trim();
+    if (!direct && /[\u4e00-\u9fff]/.test(rawName)) {
+      direct = rawName;
+    }
+    if (!direct && /[\u4e00-\u9fff]/.test(orig)) {
+      return { text: '', pendingSeed: '' };
+    }
+  } else if (ui === 'ko') {
+    direct = String(movie.nameKo || '').trim();
+    if (!direct && /[\uac00-\ud7af]/.test(orig)) {
+      return { text: '', pendingSeed: '' };
+    }
+  }
+
+  if (direct) {
+    return { text: isSameMovieTitle(direct, orig) ? '' : direct, pendingSeed: '' };
+  }
+
+  const seed = String(movie.nameEn || (!isBogusOriginTitle(movie.origin_name) ? movie.origin_name : '') || rawName || orig).trim();
+  if (!seed) return { text: '', pendingSeed: '' };
+
+  const cacheKey = `${ui}::${seed.toLowerCase()}`;
+  if (_titleTransCache.has(cacheKey)) {
+    const hit = _titleTransCache.get(cacheKey) || '';
+    return { text: isSameMovieTitle(hit, orig) ? '' : hit, pendingSeed: '' };
+  }
+
+  scheduleLiveTitleTranslation();
+  return { text: '', pendingSeed: seed };
+}
+
+function applyTranslatedTitlesToDom(ui) {
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('[data-trans-sub-src]').forEach((el) => {
+    const seed = el.getAttribute('data-trans-sub-src') || '';
+    const orig = el.getAttribute('data-orig-title') || '';
+    if (!seed) return;
+    const hit = _titleTransCache.get(`${ui}::${seed.toLowerCase()}`);
+    if (hit !== undefined) {
+      el.textContent = isSameMovieTitle(hit, orig) ? '' : hit;
+      el.removeAttribute('data-trans-sub-src');
+    }
+  });
+}
+
+async function translateSingleTitleBatchFree(seeds, ui) {
+  const tl = ui === 'zh' ? 'zh-CN' : ui;
+  await Promise.allSettled(
+    seeds.map(async (seed) => {
+      const cacheKey = `${ui}::${seed.toLowerCase()}`;
+      if (_titleTransCache.has(cacheKey) || _titleTransInFlight.has(cacheKey)) return;
+      _titleTransInFlight.add(cacheKey);
+      try {
+        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(seed)}`;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const json = await res.json();
+        const translated = Array.isArray(json?.[0])
+          ? json[0].map((seg) => seg?.[0] || '').join('').trim()
+          : '';
+        if (translated) {
+          _titleTransCache.set(cacheKey, translated);
+        }
+      } catch {
+        // Non-fatal network hiccup
+      } finally {
+        _titleTransInFlight.delete(cacheKey);
+      }
+    })
+  );
+}
+
+function scheduleLiveTitleTranslation() {
+  clearTimeout(_titleTransTimer);
+  _titleTransTimer = setTimeout(async () => {
+    if (typeof document === 'undefined') return;
+    const ui = resolveUiLang(state.prefs.uiLang);
+    const nodes = [...document.querySelectorAll('[data-trans-sub-src]')];
+    if (!nodes.length) return;
+    const uniqueSeeds = [];
+    const seen = new Set();
+    for (const el of nodes) {
+      const seed = (el.getAttribute('data-trans-sub-src') || '').trim();
+      if (!seed) continue;
+      const ck = `${ui}::${seed.toLowerCase()}`;
+      if (_titleTransCache.has(ck)) continue;
+      if (!seen.has(ck)) {
+        seen.add(ck);
+        uniqueSeeds.push(seed);
+      }
+    }
+    applyTranslatedTitlesToDom(ui);
+    if (!uniqueSeeds.length) return;
+
+    const SLICE = 10;
+    for (let i = 0; i < Math.min(uniqueSeeds.length, 60); i += SLICE) {
+      await translateSingleTitleBatchFree(uniqueSeeds.slice(i, i + SLICE), ui);
+      applyTranslatedTitlesToDom(ui);
+    }
+    persistTitleTransCacheSoon();
+  }, 65);
+}
 
 function getDisplayTitle(movie) {
-  if (!movie) return '';
-  const ui = resolveUiLang(state.prefs.uiLang);
-  if (ui === 'vi' && movie.nameVi) return movie.nameVi;
-  if (ui !== 'zh' && movie.nameEn) return movie.nameEn;
-  return movie.name || movie.nameEn || movie.nameVi || movie.slug || '';
+  return getOriginalTitle(movie);
+}
+
+function updatePlayerTitleBar(movie, episode) {
+  if (!movie || !episode) return;
+  const orig = getOriginalTitle(movie);
+  const sub = getTranslatedUiTitleInfo(movie).text;
+  const label = sub ? `${orig} (${sub}) • ${episode.name}` : `${orig} • ${episode.name}`;
+  if ($('hudMovieTitle')) $('hudMovieTitle').textContent = label;
+  if ($('miniTitle')) $('miniTitle').textContent = `${orig} • ${episode.name}`;
 }
 
 function getDisplayDesc(movie) {
@@ -904,10 +1121,14 @@ function toggleMyList(movie) {
     source: movie.source || 'phimapi',
     sourceId: movie.sourceId || '',
     slug: movie.slug,
-    name: getDisplayTitle(movie),
+    name: movie.name || getOriginalTitle(movie),
+    nameOrig: movie.nameOrig || '',
     nameEn: movie.nameEn || '',
     nameVi: movie.nameVi || '',
-    origin_name: movie.origin_name || movie.name || '',
+    nameTh: movie.nameTh || '',
+    nameZh: movie.nameZh || '',
+    nameKo: movie.nameKo || '',
+    origin_name: getOriginalTitle(movie) || movie.origin_name || movie.name || '',
     poster: movie.poster || '',
     year: movie.year || '',
     quality: movie.quality || 'HD',
@@ -963,14 +1184,17 @@ function refreshEpisodeReleaseNotifications() {
 
   listEl.innerHTML = '';
   alerts.forEach(({ item, knownEp, latestEp }) => {
+    const origT = getOriginalTitle(item);
+    const subT = getTranslatedUiTitleInfo(item);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'notif-item';
     btn.innerHTML = `
       <img src="${escapeHtml(item.poster || './assets/icon-192.png?v=2')}" alt="" />
       <div style="min-width:0;flex:1;">
-        <div style="font-size:12.5px;font-weight:800;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(getDisplayTitle(item))}</div>
-        <div style="font-size:11px;color:#86efac;font-weight:700;margin-top:2px;">🆕 ${escapeHtml(knownEp ? `${knownEp} → ` : '')}${escapeHtml(latestEp)}</div>
+        <div style="font-size:12.5px;font-weight:800;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(origT)}</div>
+        ${subT.text || subT.pendingSeed ? `<div style="font-size:11px;color:#86efac;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" ${subT.pendingSeed ? `data-trans-sub-src="${escapeHtml(subT.pendingSeed)}" data-orig-title="${escapeHtml(origT)}"` : ''}>${escapeHtml(subT.text)}</div>` : ''}
+        <div style="font-size:11px;color:#cbd5e1;font-weight:700;margin-top:2px;">🆕 ${escapeHtml(knownEp ? `${knownEp} → ` : '')}${escapeHtml(latestEp)}</div>
       </div>
     `;
     btn.onclick = () => {
@@ -1134,6 +1358,25 @@ function getCategoryLabel(catId) {
   return cFound ? `${cFound.flag || '🌍'} ${cFound.name}` : catId;
 }
 
+function renderSourcePicker(sources) {
+  if (Array.isArray(sources) && sources.length) {
+    state.sourceDirectory = sources;
+  }
+  const sel = $('sourcePickerSelect');
+  if (!sel) return;
+  const list = state.sourceDirectory.length
+    ? state.sourceDirectory
+    : [{ id: 'core_kkphim', name: 'KKPhim v3 (36 Countries)' }];
+  const curVal = sel.value || '';
+  sel.innerHTML = `<option value="">${escapeHtml(tr('allSourcesOpt', { n: list.length }))}</option>` +
+    list
+      .map((s) => {
+        const icon = s.sourceType === 'M3U_PLAYLIST' ? '📺' : s.sourceType === 'WIKIMEDIA_CINEMA' ? '🎬' : '🌐';
+        return `<option value="${escapeHtml(s.id)}" ${s.id === curVal ? 'selected' : ''}>${icon} ${escapeHtml(s.name)}</option>`;
+      })
+      .join('');
+}
+
 function renderCountryPicker(countries) {
   if (Array.isArray(countries) && countries.length) {
     state.globalCountries = countries;
@@ -1173,18 +1416,25 @@ function setUiLanguage(code) {
   savePrefs();
   applyUiTranslations();
   renderCategories();
+  renderHistorySection();
   if (state.heroMovies.length) renderHero(state.heroMovies[state.heroIndex] || state.heroMovies[0]);
   else if (state.movies.length) renderHero(state.movies[0]);
   if (state.activeCategory === 'hot' && state.homeRows.length) {
     renderHomeSwimlanes();
+  } else if (state.movies.length && $('catalogGridSection')?.style.display !== 'none') {
+    const cat = CATEGORIES.find((c) => c.id === state.activeCategory);
+    const title = cat && !$('searchInputDesktop').value.trim()
+      ? getCategoryLabel(cat.id)
+      : ($('catalogTitle')?.textContent || '');
+    renderMovieGrid(state.movies, title);
   }
   if ($('detailView').classList.contains('active') && state.currentMovie) {
     renderDetailView(state.currentMovie);
   }
-  const cat = CATEGORIES.find((c) => c.id === state.activeCategory);
-  if (cat && !$('searchInputDesktop').value.trim()) {
-    $('catalogTitle').textContent = getCategoryLabel(cat.id);
+  if ($('playerModal')?.classList.contains('open') && state.currentMovie && state.currentEpisode) {
+    updatePlayerTitleBar(state.currentMovie, state.currentEpisode);
   }
+  scheduleLiveTitleTranslation();
 }
 
 function applyUiTranslations() {
@@ -1207,6 +1457,7 @@ function applyUiTranslations() {
   setHtml('footerTagline', 'footerTagline');
   setText('footerApkLink', 'downloadApk');
   renderCountryPicker();
+  renderSourcePicker();
   renderMyListSection();
   if ($('hudLockBtn')) $('hudLockBtn').title = tr('lockBtn');
   const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
@@ -1422,8 +1673,12 @@ function saveHistoryItem(movie, ep, currentTime, duration, { immediateCloudFlush
       source: movie.source || 'phimapi',
       sourceId: movie.sourceId || '',
       name: movie.name,
+      nameOrig: movie.nameOrig || '',
       nameEn: movie.nameEn || '',
       nameVi: movie.nameVi || '',
+      nameTh: movie.nameTh || '',
+      nameZh: movie.nameZh || '',
+      nameKo: movie.nameKo || '',
       origin_name: movie.origin_name || '',
       poster: movie.poster,
       year: movie.year || '',
@@ -1650,13 +1905,15 @@ function mapPhimItems(json) {
   return rawItems.map((m) => ({
     slug: m.slug,
     name: m.name,
-    origin_name: m.origin_name || '',
+    nameVi: m.name || '',
+    origin_name: m.origin_name || m.name || '',
     year: m.year ? String(m.year) : '',
     quality: m.quality || 'FHD',
     episode_current: m.episode_current || '',
     poster: normalizeImage(m.poster_url || m.thumb_url),
     backdrop: normalizeImage(m.thumb_url || m.poster_url),
     genres: Array.isArray(m.category) ? m.category.map((c) => c?.name).filter(Boolean).slice(0, 3) : [],
+    countries: Array.isArray(m.country) ? m.country.map((c) => c?.name).filter(Boolean).slice(0, 2) : [],
     tmdbScore: Number(m.tmdb?.vote_average || 0) || 0,
     content: '',
   }));
@@ -1716,6 +1973,9 @@ function applyFeedPayload(feed, { persistCache = false } = {}) {
   }
   if (Array.isArray(feed.countries) && feed.countries.length) {
     renderCountryPicker(feed.countries);
+  }
+  if (Array.isArray(feed.sourceDirectory) && feed.sourceDirectory.length) {
+    renderSourcePicker(feed.sourceDirectory);
   }
   state.homeRows = feed.rows;
   state.movies = feed.rows[0]?.movies || [];
@@ -2095,8 +2355,9 @@ function renderHero(movie) {
   const matchText = movie.tmdbScore >= 5 ? `★ ${movie.tmdbScore.toFixed(1)} TMDB` : '🔥 HOT NEW';
   const genreLine = Array.isArray(movie.genres) && movie.genres.length ? movie.genres.join(' • ') : '';
   const epLine = movie.episode_current ? `<span style="color:#86efac;font-weight:700;">${escapeHtml(movie.episode_current)}</span>` : '';
-  const dispTitle = getDisplayTitle(movie);
-  const descText = getDisplayDesc(movie) || movie.origin_name || tr('heroDefaultDesc');
+  const origTitle = getOriginalTitle(movie);
+  const subInfo = getTranslatedUiTitleInfo(movie);
+  const descText = getDisplayDesc(movie) || tr('heroDefaultDesc');
   const savedInMyList = isInMyList(movie);
   const totalSlides = state.heroMovies.length;
   const controlsHtml = totalSlides > 1
@@ -2112,7 +2373,7 @@ function renderHero(movie) {
     : '';
 
   box.innerHTML = `
-    <img class="hero-bg" src="${movie.backdrop || movie.poster}" alt="${escapeHtml(movie.name)}" />
+    <img class="hero-bg" src="${movie.backdrop || movie.poster}" alt="${escapeHtml(origTitle)}" />
     <div class="hero-overlay"></div>
     <div class="hero-content">
       <div class="hero-inner">
@@ -2120,7 +2381,8 @@ function renderHero(movie) {
           <div class="nf-series-mark"><span class="nki-tag">NKI</span><span>AI CINEMA</span></div>
           <span class="live-feed-pill">● AUTO-UPDATED</span>
         </div>
-        <h1 class="hero-title">${escapeHtml(dispTitle)}</h1>
+        <h1 class="hero-title">${escapeHtml(origTitle)}</h1>
+        <div class="hero-translated-title" ${subInfo.pendingSeed ? `data-trans-sub-src="${escapeHtml(subInfo.pendingSeed)}" data-orig-title="${escapeHtml(origTitle)}"` : ''}>${escapeHtml(subInfo.text)}</div>
         <div class="hero-meta">
           <span class="match-score">${escapeHtml(matchText)}</span>
           <span style="color:#e5e5e5;">${escapeHtml(movie.year || '2026')}</span>
@@ -2184,8 +2446,13 @@ function renderHistorySection() {
       source: item.source || 'phimapi',
       sourceId: item.sourceId || '',
       name: item.name,
+      nameOrig: item.nameOrig || '',
       nameEn: item.nameEn || '',
       nameVi: item.nameVi || '',
+      nameTh: item.nameTh || '',
+      nameZh: item.nameZh || '',
+      nameKo: item.nameKo || '',
+      origin_name: item.origin_name || '',
       year: `${item.epName} • ${formatTime(item.position)}`,
       quality: formatTime(item.position),
       poster: item.poster,
@@ -2224,20 +2491,21 @@ function renderMovieGrid(list, title) {
 
 function createMovieCardElement(movie) {
   const el = document.createElement('div');
-  const dispName = getDisplayTitle(movie);
+  const origName = getOriginalTitle(movie);
+  const subInfo = getTranslatedUiTitleInfo(movie);
   const metaBits = [
     movie.year || '',
     Array.isArray(movie.countries) && movie.countries.length ? movie.countries[0] : '',
     movie.sourceName && movie.source !== 'phimapi' ? movie.sourceName.split(' ')[0] : '',
   ].filter(Boolean);
-  const metaLine = metaBits.length ? metaBits.join(' • ') : (movie.origin_name || 'HD • AI Sub');
+  const metaLine = metaBits.length ? metaBits.join(' • ') : 'HD • AI Sub';
   const posterSrc = movie.poster || './assets/icon-192.png?v=2';
 
   const hasCloudSub = Boolean(movie.hasCloudSub || (movie.slug && state.cloudSubSlugs.has(normalizeMovieSlug(movie.slug))));
   el.className = 'movie-card';
   el.innerHTML = `
     <div class="poster-wrap">
-      <img loading="lazy" src="${escapeHtml(posterSrc)}" alt="${escapeHtml(dispName)}" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.classList.add('img-fallback');this.src='./assets/icon-192.png?v=2';}" />
+      <img loading="lazy" src="${escapeHtml(posterSrc)}" alt="${escapeHtml(origName)}" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.classList.add('img-fallback');this.src='./assets/icon-192.png?v=2';}" />
       <span class="card-nki-mark">NKI</span>
       <span class="card-badge">AI</span>
       <span class="card-quality">${escapeHtml((movie.episode_current || movie.quality || 'HD').slice(0, 12))}</span>
@@ -2246,7 +2514,8 @@ function createMovieCardElement(movie) {
       ${movie.progress ? `<div class="card-progress"><div class="card-progress-fill" style="width:${Math.round(movie.progress * 100)}%"></div></div>` : ''}
     </div>
     <div class="card-info">
-      <div class="card-title">${escapeHtml(dispName)}</div>
+      <div class="card-title" title="${escapeHtml(origName)}">${escapeHtml(origName)}</div>
+      <div class="card-sub-title" ${subInfo.pendingSeed ? `data-trans-sub-src="${escapeHtml(subInfo.pendingSeed)}" data-orig-title="${escapeHtml(origName)}"` : ''}>${escapeHtml(subInfo.text)}</div>
       <div class="card-meta">${escapeHtml(metaLine)}</div>
     </div>
   `;
@@ -2439,9 +2708,9 @@ function renderDetailView(detail) {
     ? tr('continueEp', { ep: resumeEp.name, time: formatTime(resumeSec) })
     : (firstEp ? tr('watchNowEp', { ep: firstEp.name }) : '');
   const lang = resolveLanguage(state.prefs.primaryLang);
-  const dispTitle = getDisplayTitle(detail);
+  const origTitle = getOriginalTitle(detail);
+  const subInfo = getTranslatedUiTitleInfo(detail);
   const dispDesc = getDisplayDesc(detail) || tr('heroDefaultDesc');
-  const origSubtitle = dispTitle !== detail.name ? detail.name : detail.origin_name;
   const savedInMyList = isInMyList(detail);
   const primarySrvEps = detail.servers[0]?.episodes || [];
   const defaultSubEp = resumeEp || primarySrvEps[0] || null;
@@ -2467,15 +2736,15 @@ function renderDetailView(detail) {
       ${resumeEp ? `<button class="btn-glass" id="detailCastBtn">${escapeHtml(tr('castToTv'))}</button>` : ''}
     </div>
     <div class="detail-hero">
-      <img class="detail-poster" src="${escapeHtml(detail.poster || './assets/icon-192.png?v=2')}" alt="${escapeHtml(dispTitle)}" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='./assets/icon-192.png?v=2';}" />
+      <img class="detail-poster" src="${escapeHtml(detail.poster || './assets/icon-192.png?v=2')}" alt="${escapeHtml(origTitle)}" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='./assets/icon-192.png?v=2';}" />
       <div style="display:flex;flex-direction:column;gap:10px;min-width:0;">
         <div class="hero-meta">
           <span class="match-score">${hasScore ? `★ ${Number(detail.tmdbScore).toFixed(1)}` : '98% Match'}</span>
           <span class="badge-ai" id="detailHeroSubBadge">AI SUB (${lang.badge})</span>
           <span style="font-size:12px;color:#b3b3b3;font-weight:700;">${escapeHtml(detail.year)} • ${escapeHtml(detail.time || detail.quality)}</span>
         </div>
-        <h2 style="font-size:clamp(20px,3.2vw,32px);font-weight:900;">${escapeHtml(dispTitle)}</h2>
-        ${origSubtitle ? `<div style="font-size:13px;color:#b3b3b3;">${escapeHtml(origSubtitle)}</div>` : ''}
+        <h2 style="font-size:clamp(20px,3.2vw,32px);font-weight:900;">${escapeHtml(origTitle)}</h2>
+        <div class="detail-translated-title" ${subInfo.pendingSeed ? `data-trans-sub-src="${escapeHtml(subInfo.pendingSeed)}" data-orig-title="${escapeHtml(origTitle)}"` : ''}>${escapeHtml(subInfo.text)}</div>
         <p style="font-size:13.5px;color:#e5e5e5;line-height:1.6;">${escapeHtml(dispDesc)}</p>
         ${directors.length ? `<div class="detail-people-row"><span>Đạo diễn:</span>${directors.map((d) => `<button type="button" class="person-chip" data-person="${escapeHtml(d)}">${escapeHtml(d)}</button>`).join('')}</div>` : ''}
         ${actors.length ? `<div class="detail-people-row"><span>Diễn viên:</span>${actors.map((a) => `<button type="button" class="person-chip" data-person="${escapeHtml(a)}">${escapeHtml(a)}</button>`).join('')}</div>` : ''}
@@ -3692,10 +3961,10 @@ function updateMediaSession(movie, episode) {
 /* ==================== UNIFIED AI SUBTITLE ENGINE (PARALLEL SRT + 10-MIN HLS LOOKAHEAD AUDIO + SURGICAL GAP REPAIR) ==================== */
 const HLS_LOOKAHEAD_TARGET_MS = 10 * 60 * 1000; // Minimum 10 minutes pre-translated ahead of playhead
 const HLS_LOOKAHEAD_REFILL_MS = 7 * 60 * 1000;  // Refill back to 10 min whenever ahead-buffer drops < 7 min
-const HLS_AUDIO_WINDOW_SEC = 28;                // ~28s overlapped ADTS AAC -> 99.5% complete dialogue, zero mid-clip cutoff!
-const HLS_AUDIO_CONCURRENCY = 2;                // 2 steady parallel workers -> prevents Gemini burst 429/504 holes!
-const SRT_BATCH_SIZE = 55;                      // Within /api/ai/translate 80-line limit
-const SRT_CONCURRENCY = 3;                      // 3 parallel SRT batches -> full 1,200-line film in ~10-15s!
+const HLS_AUDIO_WINDOW_SEC = 68;                // ~68s overlapped ADTS AAC -> ~60% fewer AI calls, zero mid-clip cutoff!
+const HLS_AUDIO_CONCURRENCY = 2;                // 2 steady parallel workers -> prevents burst 429/504 holes!
+const SRT_BATCH_SIZE = 95;                      // Larger Hybrid batches (within /api/ai/translate 120-line limit)
+const SRT_CONCURRENCY = 3;                      // 3 parallel SRT batches -> full 1,200-line film in ~6-10s!
 
 function loadCachedSubSmart(movieSlug, episode, langCode) {
   const key = buildSubCacheKey(movieSlug, episode, langCode);
@@ -3800,7 +4069,11 @@ function blobToBase64(blob) {
 }
 
 function hasAiAudioCredentials() {
-  return isCloudSignedIn() || (state.prefs.geminiApiKey || '').trim().length >= 15;
+  return (
+    isCloudSignedIn() ||
+    (state.prefs.geminiApiKey || '').trim().length >= 15 ||
+    (state.prefs.groqApiKey || '').trim().length >= 15
+  );
 }
 
 function buildMovieContext(movie) {
@@ -4268,10 +4541,19 @@ async function runParallelSrtTranslation({ job, jobId, movie, episode, cues, sou
         targetLang: targetLang.code,
         geminiApiKey: state.prefs.geminiApiKey,
         geminiModel: state.prefs.geminiModel,
+        costMode: state.prefs.subCostMode || 'economy',
+        liveModels: state.liveModels || [],
         cloudTranslator: isCloudSignedIn() ? cloudTranslateCueBatch : null,
         movieContext: movieCtx,
         onEngine: (eng) => {
-          job.engineLabel = eng === 'cloud-gemini' ? 'Gemini AI' : eng === 'local-gemini' ? 'Gemini Key' : 'Free Neural';
+          job.engineLabel =
+            eng === 'cloud-hybrid' || eng === 'local-hybrid'
+              ? 'Hybrid AI ⚡'
+              : eng === 'cloud-gemini'
+                ? 'Gemini AI'
+                : eng === 'local-gemini'
+                  ? 'Gemini Key'
+                  : 'Free Neural';
         },
       });
       if (job.id !== jobId || !job.active) return;
@@ -4363,6 +4645,8 @@ async function transcribeSingleHlsAudioWindow({ win, job, targetLang, movieCtx, 
   const previousLines = getPreviousContextLines(job?.cues || state.primaryCues, win.startMs, 4);
 
   const attemptCall = async () => {
+    const costMode = state.prefs.subCostMode || 'economy';
+    const groqKey = (state.prefs.groqApiKey || '').trim();
     if (isCloudSignedIn()) {
       const resp = await cloudTranscribeAudioChunk({
         audioBase64,
@@ -4371,20 +4655,29 @@ async function transcribeSingleHlsAudioWindow({ win, job, targetLang, movieCtx, 
         chunkDurationMs: win.durationMs,
         targetLang: targetLang.code,
         model: state.prefs.geminiModel,
+        costMode,
+        groqApiKey: groqKey,
         movieContext: movieCtx,
         previousLines,
         retrySensitive,
       });
+      if (resp?.modelUsed && job) {
+        job.engineLabel = String(resp.modelUsed).includes('whisper') ? 'Groq Whisper ⚡' : 'Gemini Lite ⚡';
+      }
       return Array.isArray(resp?.cues) ? sanitizeAndPolishAudioCues(resp.cues) : [];
     }
     const direct = await transcribeAudioChunkDirect({
       audioBase64,
+      adtsBytes,
       mimeType,
       chunkStartOffsetMs: win.startMs,
       chunkDurationMs: win.durationMs,
       targetLang: targetLang.code,
       apiKey: state.prefs.geminiApiKey,
+      groqApiKey: groqKey,
+      costMode,
       modelId: state.prefs.geminiModel,
+      liveModels: state.liveModels || [],
       movieContext: movieCtx,
       previousLines,
       retrySensitive,
@@ -4445,9 +4738,7 @@ async function fillHlsAudioRange({ job, jobId, anchorMs, targetEndMs, isFullEpis
   const alreadyInRange = totalRangeWindows - pending.length;
   let doneInThisPass = 0;
   let fatalError = null;
-  let cursor = 0;
   const failedWins = [];
-  const suspiciousEmptyWins = [];
   const startedAt = Date.now();
 
   const updateProgressText = () => {
@@ -4504,16 +4795,7 @@ async function fillHlsAudioRange({ job, jobId, anchorMs, targetEndMs, isFullEpis
     }
     if (job.id !== jobId || !job.active) return;
 
-    // Flag suspicious empty or early-truncated windows for automatic second-pass sensitive recovery!
-    if (!isRepair && !skippedSilence && byteLength >= 24000) {
-      const lastCueEnd = newCues.length ? (newCues[newCues.length - 1].endMs || 0) : 0;
-      const winDur = Math.max(1000, win.endMs - win.startMs);
-      const stoppedTooEarly = newCues.length > 0 && winDur >= 22000 && (lastCueEnd - win.startMs) < winDur * 0.36;
-      if (newCues.length === 0 || stoppedTooEarly) {
-        suspiciousEmptyWins.push(win);
-      }
-    }
-
+    // Never auto re-bill empty/music/fight windows (Groq Whisper + VAD already verified speech presence)!
     job.hlsDoneWindowSet.add(win.index);
     job.hlsDoneRanges = mergeTimeRanges([...(job.hlsDoneRanges || []), [win.startMs, win.endMs]]);
     if (!isRepair) doneInThisPass += 1;
@@ -4535,7 +4817,7 @@ async function fillHlsAudioRange({ job, jobId, anchorMs, targetEndMs, isFullEpis
     updateProgressText();
 
     // Persist incremental cache monotonically every window so closing/refreshing NEVER loses progress!
-    const allDoneNow = job.hlsDoneWindowSet.size >= job.hlsWindows.length && !failedWins.length && !suspiciousEmptyWins.length;
+    const allDoneNow = job.hlsDoneWindowSet.size >= job.hlsWindows.length && !failedWins.length;
     const shouldPushCloud = allDoneNow || (doneInThisPass % 4 === 0 && job.cues.length >= 6);
     await persistJobSubCache({
       movie, episode, langCode: targetLang.code, sourceLangCode: 'auto',
@@ -4550,26 +4832,46 @@ async function fillHlsAudioRange({ job, jobId, anchorMs, targetEndMs, isFullEpis
     });
   };
 
-  // #6 Dynamic Playback-Priority Queue: if user seeks mid-translation, immediately prioritize [seek - 5s, seek + 95s]!
+  // #6 Non-Aborting Dynamic Playback-Priority Queue:
+  // If user seeks mid-translation, dynamically inject the new [seek, seek + 10m] windows at top priority
+  // WITHOUT aborting in-flight HTTP calls (zero wasted tokens on already-billed requests!).
   const remaining = pending.slice();
+  const queuedSet = new Set(remaining.map((w) => w.index));
   const pickNextPendingWindow = () => {
-    if (!remaining.length) return null;
     const pAnchor = Number(job.priorityAnchorMs);
     if (Number.isFinite(pAnchor) && pAnchor >= 0) {
+      const pTargetEnd = Math.min(job.totalDurationMs || Infinity, pAnchor + HLS_LOOKAHEAD_TARGET_MS);
+      for (const w of job.hlsWindows) {
+        if (
+          w.endMs > pAnchor - 5000 &&
+          w.startMs < pTargetEnd &&
+          !job.hlsDoneWindowSet.has(w.index) &&
+          !job.inFlightWindows?.has(w.index) &&
+          !queuedSet.has(w.index)
+        ) {
+          remaining.push(w);
+          queuedSet.add(w.index);
+        }
+      }
       let bestIdx = -1;
       let bestStart = Infinity;
       for (let i = 0; i < remaining.length; i++) {
         const w = remaining[i];
-        if (w.endMs > pAnchor - 5000 && w.startMs <= pAnchor + 95000 && w.startMs < bestStart) {
+        if (w.endMs > pAnchor - 5000 && w.startMs <= pAnchor + 140000 && w.startMs < bestStart) {
           bestStart = w.startMs;
           bestIdx = i;
         }
       }
       if (bestIdx >= 0) {
-        return remaining.splice(bestIdx, 1)[0];
+        const picked = remaining.splice(bestIdx, 1)[0];
+        queuedSet.delete(picked.index);
+        return picked;
       }
     }
-    return remaining.shift();
+    if (!remaining.length) return null;
+    const next = remaining.shift();
+    queuedSet.delete(next.index);
+    return next;
   };
 
   const workerFn = async () => {
@@ -4599,15 +4901,9 @@ async function fillHlsAudioRange({ job, jobId, anchorMs, targetEndMs, isFullEpis
   await Promise.all(Array.from({ length: Math.min(HLS_AUDIO_CONCURRENCY, pending.length) }, () => workerFn()));
   if (job.id !== jobId) return;
 
-  // Dedicated sequential 1-by-1 gap-repair pass: recovers BOTH failed windows AND suspicious empty/early-cutoff windows!
-  if (!fatalError && (failedWins.length > 0 || suspiciousEmptyWins.length > 0) && job.active) {
-    const repairQueue = [
-      ...failedWins.map((w) => ({ win: w, sensitive: true })),
-      ...suspiciousEmptyWins
-        .filter((w) => !failedWins.some((f) => f.index === w.index))
-        .slice(0, 12)
-        .map((w) => ({ win: w, sensitive: true })),
-    ];
+  // Sequential 1-by-1 retry ONLY for genuine HTTP/network errors (never re-bills normal silent/action clips!)
+  if (!fatalError && failedWins.length > 0 && job.active) {
+    const repairQueue = failedWins.map((w) => ({ win: w, sensitive: false }));
     for (let rIdx = 0; rIdx < repairQueue.length; rIdx++) {
       if (job.id !== jobId || !job.active || fatalError) break;
       const { win, sensitive } = repairQueue[rIdx];
@@ -4749,18 +5045,18 @@ async function maybeRefillHlsLookahead(curSec, { forceJump = false } = {}) {
 
   if (!curUntranslated && bufferedAheadMs >= HLS_LOOKAHEAD_REFILL_MS) return;
 
-  // If user seeked far outside current filling range, abort old range and prioritize new playhead!
-  if (j.hlsFilling && forceJump && curUntranslated) {
-    if (j.abortCtrl) {
-      try { j.abortCtrl.abort(); } catch { /* ignore */ }
+  // If user seeked while workers are active: NEVER abort in-flight Gemini/Groq HTTP calls (prevents paying twice!).
+  // Instead, redirect priorityAnchorMs & targetMs so the next free worker jumps straight to the new playhead!
+  if (j.hlsFilling) {
+    if (forceJump && curUntranslated) {
+      j.priorityAnchorMs = curMs;
+      j.hlsAnchorMs = curMs;
+      j.targetMs = Math.max(j.targetMs || 0, Math.min(j.totalDurationMs, curMs + HLS_LOOKAHEAD_TARGET_MS));
     }
-    j.id += 1;
-    j.abortCtrl = new AbortController();
-  } else if (j.hlsFilling) {
     return;
-  } else {
-    j.abortCtrl = new AbortController();
   }
+  j.priorityAnchorMs = curMs;
+  j.abortCtrl = new AbortController();
 
   const jobId = j.id;
   const keepFull = j.scope === 'full';
@@ -5035,7 +5331,8 @@ async function polishCurrentSubtitlesWithAi({ movie, episode, langCode = '', ini
         cues: slice,
         targetLang: targetLang.code,
         geminiApiKey: state.prefs.geminiApiKey,
-        geminiModel: state.prefs.geminiModel || 'gemini-2.5-flash',
+        geminiModel: state.prefs.geminiModel || 'gemini-flash-lite-latest',
+        liveModels: state.liveModels || [],
         cloudPolisher: isCloudSignedIn() ? cloudPolishSubtitleBatch : null,
         movieContext: movieCtx,
       });
@@ -5790,6 +6087,8 @@ async function captureNextAudioSubChunk(sessionId) {
             chunkDurationMs: CHUNK_MS,
             targetLang: targetLang.code,
             model: state.prefs.geminiModel,
+            costMode: state.prefs.subCostMode || 'economy',
+            groqApiKey: state.prefs.groqApiKey || '',
             movieContext: buildMovieContext(state.currentMovie),
           });
           cues = Array.isArray(resp?.cues) ? resp.cues : [];
@@ -5801,7 +6100,10 @@ async function captureNextAudioSubChunk(sessionId) {
             chunkDurationMs: CHUNK_MS,
             targetLang: targetLang.code,
             apiKey: state.prefs.geminiApiKey,
+            groqApiKey: state.prefs.groqApiKey || '',
+            costMode: state.prefs.subCostMode || 'economy',
             modelId: state.prefs.geminiModel,
+            liveModels: state.liveModels || [],
             movieContext: buildMovieContext(state.currentMovie),
           });
         }
@@ -6979,8 +7281,7 @@ function openPlayer(movie, episode, startSec = 0, { preserveFailover = false, pr
   document.documentElement.style.overflow = 'hidden';
   document.body.style.overflow = 'hidden';
 
-  $('hudMovieTitle').textContent = `${getDisplayTitle(movie)} • ${episode.name}`;
-  if ($('miniTitle')) $('miniTitle').textContent = `${getDisplayTitle(movie)} • ${episode.name}`;
+  updatePlayerTitleBar(movie, episode);
   updateSubStatusBadge(tr('checkingSavedSub'));
   applyVolumeBoost(state.volumeScale);
   applyHardsubMaskUi();
@@ -6988,13 +7289,33 @@ function openPlayer(movie, episode, startSec = 0, { preserveFailover = false, pr
   stopTtsSpeech();
   setControlsVisible(true);
 
-  // Destroy previous HLS instance
+  // Destroy previous HLS instance & any embed iframe
   if (state.hls) {
     state.hls.destroy();
     state.hls = null;
   }
+  const prevEmbed = $('playerEmbedFrame');
+  if (prevEmbed) prevEmbed.remove();
+  video.style.display = 'block';
+  if ($('hudBottomBar')) $('hudBottomBar').style.display = '';
 
-  const streamUrl = episode.link_m3u8;
+  const streamUrl = episode.link_m3u8 || '';
+  const embedUrl = episode.link_embed || '';
+  if (!streamUrl && embedUrl) {
+    video.pause();
+    video.removeAttribute('src');
+    video.style.display = 'none';
+    if ($('hudBottomBar')) $('hudBottomBar').style.display = 'none';
+    const iframe = document.createElement('iframe');
+    iframe.id = 'playerEmbedFrame';
+    iframe.src = embedUrl;
+    iframe.allow = 'autoplay; fullscreen; encrypted-media; picture-in-picture';
+    iframe.allowFullscreen = true;
+    iframe.style.cssText = 'position:absolute;inset:54px 0 0 0;width:100%;height:calc(100% - 54px);border:0;background:#000;z-index:2;';
+    $('playerStage')?.appendChild(iframe);
+    updateSubStatusBadge('Embed Player');
+    return;
+  }
   video.crossOrigin = 'anonymous';
 
   const applyPendingResumeSeek = () => {
@@ -7193,6 +7514,10 @@ function closePlayer(e) {
   if ($('detailView').classList.contains('active') && state.currentMovie && Array.isArray(state.currentMovie.servers) && state.currentMovie.servers.length) {
     renderDetailView(state.currentMovie);
   }
+  const prevEmbed = $('playerEmbedFrame');
+  if (prevEmbed) prevEmbed.remove();
+  video.style.display = 'block';
+  if ($('hudBottomBar')) $('hudBottomBar').style.display = '';
   video.pause();
   video.removeAttribute('src');
   disconnectAudioCaptureTap();
@@ -8357,8 +8682,8 @@ async function loadAdminVaultPanel() {
     const data = await cloudFetchAdminConfig();
     const cfg = data.config || {};
     box.innerHTML = [
-      `🔑 <strong>Vercel Env Key:</strong> ${cfg.hasEnvKey ? '✅ Configured' : '❌ Not set'}`,
-      `🔐 <strong>Admin Vault Key:</strong> ${cfg.hasVaultKey ? `✅ Override (${escapeHtml(cfg.maskedVaultKey)})` : 'Using Vercel Env'}`,
+      `🔑 <strong>Gemini Env / Vault:</strong> ${cfg.hasVaultKey ? `✅ Vault (${escapeHtml(cfg.maskedVaultKey)})` : cfg.hasEnvKey ? '✅ Vercel Env' : '❌ Not set'}`,
+      `🎙️ <strong>Groq Whisper Turbo (Gói 2 Siêu Rẻ):</strong> ${cfg.hasVaultGroqKey ? `✅ Vault (${escapeHtml(cfg.maskedGroqKey)})` : cfg.hasEnvGroqKey ? '✅ Vercel Env' : '⚪ Optional (Not set — using Gói 1)'}`,
       `☁️ <strong>Shared AI Subtitles Cached:</strong> ${cfg.cachedSubtitlesCount || 0} episodes`,
     ].join('<br>');
 
@@ -8889,7 +9214,7 @@ function populateModelSelects() {
   const userSelect = $('geminiModelSelect');
   const adminSelect = $('adminDefaultModelSelect');
   const statusEl = $('geminiModelsStatus');
-  const curUserModel = state.prefs.geminiModel || getCloudSession()?.defaultModel || 'gemini-3-flash-preview';
+  const curUserModel = state.prefs.geminiModel || getCloudSession()?.defaultModel || 'gemini-flash-lite-latest';
   const curAdminModel = state.adminGlobalModel || getCloudSession()?.defaultModel || curUserModel;
 
   const list = Array.isArray(state.liveModels) && state.liveModels.length
@@ -8897,6 +9222,14 @@ function populateModelSelects() {
     : [
         { id: curUserModel, displayName: `${curUserModel} (Click Load Models)` },
       ];
+
+  const formatTierTag = (m) => {
+    const low = String(m?.id || '').toLowerCase();
+    if (/flash-lite|-lite\b/.test(low)) return ' [⚡ Lite • Siêu tiết kiệm]';
+    if (/\bpro\b|ultra|carbon|neon|argon/.test(low)) return ' [💎 Pro • Tốn token]';
+    if (/\bflash\b|hydrogen/.test(low)) return ' [🚀 Fast]';
+    return '';
+  };
 
   const ensurePresent = (arr, id) => {
     if (id && !arr.some((m) => m.id === id)) {
@@ -8909,8 +9242,8 @@ function populateModelSelects() {
     ensurePresent(uList, curUserModel);
     userSelect.innerHTML = uList
       .map((m) => {
-        const label = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
-        return `<option value="${escapeHtml(m.id)}" ${m.id === curUserModel ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        const base = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
+        return `<option value="${escapeHtml(m.id)}" ${m.id === curUserModel ? 'selected' : ''}>${escapeHtml(base + formatTierTag(m))}</option>`;
       })
       .join('');
     userSelect.value = curUserModel;
@@ -8921,8 +9254,8 @@ function populateModelSelects() {
     ensurePresent(aList, curAdminModel);
     adminSelect.innerHTML = aList
       .map((m) => {
-        const label = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
-        return `<option value="${escapeHtml(m.id)}" ${m.id === curAdminModel ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        const base = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
+        return `<option value="${escapeHtml(m.id)}" ${m.id === curAdminModel ? 'selected' : ''}>${escapeHtml(base + formatTierTag(m))}</option>`;
       })
       .join('');
     adminSelect.value = curAdminModel;
@@ -8958,7 +9291,17 @@ async function loadLiveGeminiModels({ silent = false } = {}) {
       if (data.defaultModel && !state.adminGlobalModel) {
         state.adminGlobalModel = data.defaultModel;
       }
-      // If saved model is not in the live list and user never chose a live one, keep selection valid
+      // Auto-migrate stale/retired model IDs (e.g. legacy 2.0/2.5) to the newest live Flash-Lite / Flash model!
+      const liveIds = new Set(data.models.map((m) => m.id));
+      if (!liveIds.has(state.prefs.geminiModel)) {
+        const bestLite = data.models.find((m) => /flash-lite|-lite\b/i.test(m.id));
+        const bestFast = data.models.find((m) => /\bflash\b|hydrogen/i.test(m.id) && !/\bpro\b/i.test(m.id));
+        const picked = (bestLite || bestFast || data.models[0])?.id;
+        if (picked) {
+          state.prefs.geminiModel = picked;
+          savePrefs();
+        }
+      }
       state.modelsLoading = false;
       populateModelSelects();
       if (!silent) showToast(`✅ Loaded ${data.models.length} live Gemini models!`);
@@ -8974,6 +9317,8 @@ async function loadLiveGeminiModels({ silent = false } = {}) {
 
 function openSettingsModal() {
   $('geminiKeyInput').value = state.prefs.geminiApiKey || '';
+  if ($('groqKeyInput')) $('groqKeyInput').value = state.prefs.groqApiKey || '';
+  if ($('subCostModeSelect')) $('subCostModeSelect').value = state.prefs.subCostMode || 'economy';
   if ($('uiLangSelect')) {
     const curUi = resolveUiLang(state.prefs.uiLang);
     $('uiLangSelect').innerHTML = UI_LANGUAGES.map(
@@ -9072,14 +9417,16 @@ function setupInstantSearchDropdown(inputId, dropdownId) {
         <button class="sd-clear-btn" type="button" style="color:#86efac;" data-sd-all="1">Xem tất cả →</button>
       </div>
     ` + items.slice(0, 6).map((m, idx) => {
-      const title = getDisplayTitle(m);
+      const origTitle = getOriginalTitle(m);
+      const subInfo = getTranslatedUiTitleInfo(m);
       const hasSub = Boolean(m.hasCloudSub || (m.slug && state.cloudSubSlugs.has(normalizeMovieSlug(m.slug))));
       const poster = m.poster || './assets/icon-192.png?v=2';
       return `
         <button class="sd-movie-item" type="button" data-sd-idx="${idx}">
           <img src="${escapeHtml(poster)}" alt="" onerror="this.src='./assets/icon-192.png?v=2'" />
           <div style="min-width:0;flex:1;">
-            <div class="sd-movie-title">${escapeHtml(title)}</div>
+            <div class="sd-movie-title">${escapeHtml(origTitle)}</div>
+            <div class="sd-movie-sub-title" ${subInfo.pendingSeed ? `data-trans-sub-src="${escapeHtml(subInfo.pendingSeed)}" data-orig-title="${escapeHtml(origTitle)}"` : ''}>${escapeHtml(subInfo.text)}</div>
             <div class="sd-movie-meta">
               <span>${escapeHtml(m.year || '')}</span>
               <span>${escapeHtml(m.episode_current || m.quality || 'HD')}</span>
@@ -9207,8 +9554,42 @@ function init() {
   // Topbar & Search + All 36 Countries Picker
   $('brandHome').onclick = () => {
     if ($('countryPickerSelect')) $('countryPickerSelect').value = '';
+    if ($('sourcePickerSelect')) $('sourcePickerSelect').value = '';
     loadCategory('hot');
   };
+  $('sourcePickerSelect')?.addEventListener('change', async (e) => {
+    const srcId = e.target.value;
+    if (!srcId) {
+      loadCategory('hot');
+      return;
+    }
+    if ($('countryPickerSelect')) $('countryPickerSelect').value = '';
+    $('searchInputDesktop').value = '';
+    $('searchInputMobile').value = '';
+    if (srcId === 'core_kkphim') {
+      loadCategory('phim-le');
+      return;
+    }
+    const srcObj = state.sourceDirectory.find((s) => s.id === srcId);
+    const titleBase = `📡 ${srcObj ? srcObj.name : srcId}`;
+    closeDetailView();
+    $('heroBox').style.display = 'none';
+    $('historySection').style.display = 'none';
+    $('homeSwimlanes').style.display = 'none';
+    $('catalogGridSection').style.display = 'block';
+    document.querySelector('.content-lift')?.classList.add('no-hero');
+    $('topbar')?.classList.add('solid');
+    $('catalogTitle').textContent = titleBase;
+    $('catalogGrid').innerHTML = renderSkeletonGridHtml(12);
+    try {
+      const data = await fetchCatalogBrowse({ sourceId: srcId });
+      const list = Array.isArray(data?.items) ? data.items : [];
+      state.movies = list;
+      renderMovieGrid(list, `${titleBase} (${list.length})`);
+    } catch {
+      showToast(tr('loadError'));
+    }
+  });
   $('countryPickerSelect')?.addEventListener('change', (e) => {
     const slug = e.target.value;
     const hasAdv = Boolean($('advGenreSelect')?.value || $('advYearSelect')?.value || Number($('advRatingSelect')?.value || 0) > 0);
@@ -9232,6 +9613,7 @@ function init() {
   $('advFilterApplyBtn')?.addEventListener('click', () => executeAdvancedFilter());
   $('advFilterResetBtn')?.addEventListener('click', () => {
     if ($('countryPickerSelect')) $('countryPickerSelect').value = '';
+    if ($('sourcePickerSelect')) $('sourcePickerSelect').value = '';
     if ($('advGenreSelect')) $('advGenreSelect').value = '';
     if ($('advYearSelect')) $('advYearSelect').value = '';
     if ($('advRatingSelect')) $('advRatingSelect').value = '0';
@@ -9651,6 +10033,18 @@ function init() {
       loadLiveGeminiModels({ silent: true });
     } catch (err) {
       showToast(err.message || 'Failed to save key');
+    }
+  });
+  $('adminSaveGroqBtn')?.addEventListener('click', async () => {
+    const groqVal = $('adminGroqKeyInput')?.value.trim() || '';
+    if (!groqVal) return showToast('Nhập Groq API Key (gsk_...) hoặc __CLEAR__ để xóa');
+    try {
+      await cloudAdminAction({ action: 'updateConfig', groqApiKey: groqVal });
+      $('adminGroqKeyInput').value = '';
+      showToast('🎙️ Đã lưu Groq Whisper API Key (Gói 2 Siêu Tiết Kiệm) vào Admin Vault!');
+      loadAdminVaultPanel();
+    } catch (err) {
+      showToast(err.message || 'Không lưu được Groq Key');
     }
   });
   $('adminSavePolicyBtn')?.addEventListener('click', async () => {
@@ -10522,6 +10916,12 @@ function init() {
       state.prefs.uiLang = resolveUiLang($('uiLangSelect').value);
     }
     state.prefs.geminiApiKey = $('geminiKeyInput').value.trim();
+    if ($('groqKeyInput')) {
+      state.prefs.groqApiKey = $('groqKeyInput').value.trim();
+    }
+    if ($('subCostModeSelect')) {
+      state.prefs.subCostMode = $('subCostModeSelect').value || 'economy';
+    }
     state.prefs.geminiModel = $('geminiModelSelect').value;
     state.prefs.primaryLang = resolveLanguage($('defaultLangSelect').value).code;
     const nextPrimaryLang = state.prefs.primaryLang;

@@ -34,6 +34,8 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.phyll.filmhub.model.ContentType
 import com.phyll.filmhub.model.MovieItem
+import com.phyll.filmhub.ui.i18n.primaryOriginalTitle
+import com.phyll.filmhub.ui.i18n.rememberTranslatedMovieSubtitle
 import com.phyll.filmhub.ui.theme.BrandEmeraldVioletBrush
 import com.phyll.filmhub.ui.theme.CinemaGlass
 import com.phyll.filmhub.ui.theme.CinemaGlassBorder
@@ -72,6 +74,9 @@ fun MovieCard(
     }
     // Crisp Netflix-style tight poster corners
     val cardShape = RoundedCornerShape(8.dp)
+
+    val origTitle = movie.primaryOriginalTitle()
+    val translatedSub = rememberTranslatedMovieSubtitle(movie)
 
     Row(verticalAlignment = Alignment.Bottom) {
         // Netflix Iconic Top 10 Rank Number beside poster
@@ -125,7 +130,7 @@ fun MovieCard(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = movie.title.take(24),
+                        text = origTitle.take(24),
                         color = TextSecondary.copy(alpha = 0.7f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
@@ -137,7 +142,7 @@ fun MovieCard(
                 if (movie.posterUrl.isNotBlank()) {
                     AsyncImage(
                         model = movie.posterUrl,
-                        contentDescription = movie.title,
+                        contentDescription = origTitle,
                         contentScale = if (movie.contentType == ContentType.LIVE_CHANNEL) {
                             ContentScale.Fit
                         } else {
@@ -296,10 +301,18 @@ fun MovieCard(
                     .padding(horizontal = 7.dp, vertical = 6.dp)
             ) {
                 Text(
-                    text = movie.title,
+                    text = origTitle,
                     color = TextPrimary,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = translatedSub.ifBlank { " " },
+                    color = EmeraldNeon.copy(alpha = 0.88f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

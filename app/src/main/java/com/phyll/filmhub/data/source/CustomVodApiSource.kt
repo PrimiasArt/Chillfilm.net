@@ -66,6 +66,16 @@ class CustomVodApiSource(
         }
     }
 
+    private fun isMacCmsUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("provide/vod") || low.contains("ac=detail") || low.contains("ac=list")
+    }
+
+    private fun isNguonCUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("nguonc") || low.contains("/api/films")
+    }
+
     suspend fun resolveDetails(
         provider: VodProviderConfig,
         movie: MovieItem
@@ -75,7 +85,10 @@ class CustomVodApiSource(
         }
         val slug = movie.detailLookupId ?: return@withContext movie
         val base = provider.baseUrl.trimEnd('/')
-        val detailUrl = "$base/phim/$slug"
+        if (isMacCmsUrl(base)) {
+            return@withContext resolveMacCmsDetails(provider, movie, slug)
+        }
+        val detailUrl = if (isNguonCUrl(base)) "$base/film/$slug" else "$base/phim/$slug"
         try {
             val body = httpGet(detailUrl) ?: return@withContext movie
             val root = JSONObject(body)
@@ -123,11 +136,97 @@ class CustomVodApiSource(
         }
     }
 
+    private fun resolveMacCmsDetails(
+        provider: VodProviderConfig,
+        movie: MovieItem,
+        vodId: String
+    ): MovieItem {
+        val base = provider.baseUrl.trimEnd('/')
+        val sep = if (base.contains('?')) "&" else "?"
+        val body = httpGet("${base}${sep}ac=detail&ids=$vodId") ?: return movie
+        return try {
+            val v = JSONObject(body).optJSONArray("list")?.optJSONObject(0) ?: return movie
+            val playFroms = v.optString("vod_play_from", provider.name).split("$$$")
+            val playUrlGroups = v.optString("vod_play_url").split("$$$")
+            val servers = ArrayList<ServerGroup>()
+            for (i in playUrlGroups.indices) {
+                val eps = ArrayList<Episode>()
+                for (entry in playUrlGroups[i].split('#')) {
+                    val parts = entry.split('$')
+                    val link = (if (parts.size >= 2) parts[1] else parts[0]).trim()
+                    val epName = (if (parts.size >= 2) parts[0] else "Ep ${eps.size + 1}").trim()
+                    if (link.startsWith("http") && (link.contains(".m3u8") || link.contains(".mp4"))) {
+                        eps.add(Episode(id = "${vodId}_${i}_${eps.size}", name = epName.ifBlank { "Ep ${eps.size + 1}" }, streamUrl = link))
+                    }
+                }
+                if (eps.isNotEmpty()) {
+                    servers.add(ServerGroup(serverName = playFroms.getOrNull(i)?.ifBlank { provider.name } ?: provider.name, episodes = eps))
+                }
+            }
+            val desc = v.optString("vod_content", v.optString("vod_blurb"))
+                .replace(Regex("<[^>]*>"), "")
+                .trim()
+                .ifBlank { movie.description }
+            movie.copy(description = desc, servers = servers)
+        } catch (_: Exception) {
+            movie
+        }
+    }
+
+    private fun parseMacCmsList(jsonStr: String, provider: VodProviderConfig): List<MovieItem> {
+        return try {
+            val listArr = JSONObject(jsonStr).optJSONArray("list") ?: return emptyList()
+            val out = ArrayList<MovieItem>(listArr.length())
+            for (i in 0 until listArr.length()) {
+                val v = listArr.optJSONObject(i) ?: continue
+                val id = v.optString("vod_id").trim()
+                val name = v.optString("vod_name").trim()
+                val playUrl = v.optString("vod_play_url")
+                if (id.isEmpty() || name.isEmpty() || !playUrl.contains(".m3u8")) continue
+                val sub = v.optString("vod_sub").trim().split(Regex("[/|,;、]")).map { it.trim() }.firstOrNull { it.length >= 2 }.orEmpty()
+                val orig = sub.ifBlank { name }
+                val remarks = v.optString("vod_remarks", "HD").trim()
+                val pic = resolveImageUrl(v.optString("vod_pic"), provider.baseUrl.trimEnd('/'))
+                out.add(
+                    MovieItem(
+                        id = "${provider.id}_$id",
+                        title = name,
+                        originalTitle = orig,
+                        titleZh = name,
+                        year = v.optString("vod_year").take(4),
+                        country = CountryCategory.fromSlugOrName(v.optString("vod_area", provider.defaultCountry.code)),
+                        genre = v.optString("type_name", "Global Cinema"),
+                        quality = remarks.take(16).ifBlank { "HD" },
+                        posterUrl = pic,
+                        backdropUrl = pic,
+                        description = v.optString("vod_blurb", name).replace(Regex("<[^>]*>"), "").trim(),
+                        contentType = if (v.optString("type_name").contains("片")) ContentType.MOVIE else ContentType.SERIES,
+                        providerId = provider.id,
+                        providerName = provider.name,
+                        detailLookupId = id
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     private fun fetchStandardCmsCatalog(
         provider: VodProviderConfig,
         country: CountryCategory
     ): List<MovieItem> {
         val base = provider.baseUrl.trimEnd('/')
+        if (isMacCmsUrl(base)) {
+            val sep = if (base.contains('?')) "&" else "?"
+            val body = httpGet("${base}${sep}ac=detail&pg=1") ?: return emptyList()
+            return parseMacCmsList(body, provider)
+        }
+        if (isNguonCUrl(base)) {
+            val body = httpGet("$base/films/phim-moi-cap-nhat?page=1") ?: return emptyList()
+            return parseStandardCmsItems(body, provider, country)
+        }
         val countrySlug = when (country) {
             CountryCategory.THAILAND -> "thai-lan"
             CountryCategory.KOREA -> "han-quoc"
@@ -160,7 +259,12 @@ class CustomVodApiSource(
     private fun searchStandardCms(provider: VodProviderConfig, keyword: String): List<MovieItem> {
         val base = provider.baseUrl.trimEnd('/')
         val enc = URLEncoder.encode(keyword.trim(), "UTF-8")
-        val url = "$base/v1/api/tim-kiem?keyword=$enc&limit=24"
+        if (isMacCmsUrl(base)) {
+            val sep = if (base.contains('?')) "&" else "?"
+            val body = httpGet("${base}${sep}ac=detail&wd=$enc") ?: return emptyList()
+            return parseMacCmsList(body, provider)
+        }
+        val url = if (isNguonCUrl(base)) "$base/films/search?keyword=$enc" else "$base/v1/api/tim-kiem?keyword=$enc&limit=24"
         val body = httpGet(url) ?: return emptyList()
         return parseStandardCmsItems(body, provider, CountryCategory.GLOBAL)
     }
@@ -189,7 +293,7 @@ class CustomVodApiSource(
                 val name = item.optString("name").trim()
                 if (slug.isEmpty() || name.isEmpty()) continue
 
-                val originName = item.optString("origin_name")
+                val originName = item.optString("origin_name").ifBlank { item.optString("original_name") }
                 val year = item.optString("year")
                 val quality = item.optString("quality", "HD")
                 val lang = item.optString("lang")
@@ -214,7 +318,8 @@ class CustomVodApiSource(
                     MovieItem(
                         id = "${provider.id}_$slug",
                         title = name,
-                        originalTitle = originName,
+                        originalTitle = originName.ifBlank { name },
+                        titleVi = name,
                         year = year,
                         country = resolvedCountry,
                         genre = lang.ifBlank { "VOD ${resolvedCountry.displayName}" },

@@ -180,7 +180,7 @@ class SubtitleTranslator(
                         translateBatchWithNeuralPost(pendingTexts, targetLang)
                     }
             } else if (useGemini) {
-                runCatching { translateBatchWithGemini(pendingTexts, targetLang, geminiApiKey, cleanModel) }
+                runCatching { translateHybridSelectiveLocal(pendingTexts, targetLang, geminiApiKey, cleanModel) }
                     .getOrNull()
                     ?.takeIf { it.size == pendingTexts.size }
                     ?: translateBatchWithNeuralPost(pendingTexts, targetLang)
@@ -251,26 +251,87 @@ class SubtitleTranslator(
         }
     }
 
-    private fun translateBatchWithGemini(
+    private val viMachinePronounRegex = Regex(
+        """\b(tôi|bạn|chúng tôi|các bạn|anh ấy|cô ấy|ông ấy|bà ấy|họ|của bạn|cho bạn|của tôi)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun needsSelectivePolish(line: String, targetLang: String): Boolean {
+        val s = line.trim()
+        if (s.isEmpty()) return false
+        val words = s.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.size <= 2 && s.length <= 14) return false
+        val code = SubtitleLanguageCatalog.normalizeCode(targetLang).lowercase()
+        if (code == "vi") {
+            if (viMachinePronounRegex.containsMatchIn(s)) return true
+            return s.length >= 46
+        }
+        return words.size >= 10 || s.length >= 50
+    }
+
+    /**
+     * Gói 1 Local Hybrid Token-Saver on Android/Smart TV:
+     * 1. Translates 100% of lines via 0-token Google Neural POST.
+     * 2. Sends ONLY the ~20-35% complex/pronoun-sensitive lines in compact `i|text` format
+     *    to the dynamically selected Economy `Flash-Lite` model (~80% fewer tokens!).
+     */
+    private fun translateHybridSelectiveLocal(
         texts: List<String>,
         targetLang: String,
         apiKey: String,
         modelId: String
     ): List<String> {
-        val langLabel = SubtitleLanguageCatalog.resolve(targetLang).geminiInstructionName
-
-        val inputArray = JSONArray()
-        texts.forEachIndexed { idx, line ->
-            inputArray.put(JSONObject().put("i", idx).put("t", line))
+        if (CloudSyncClient.subCostMode == "full") {
+            return translateBatchWithGemini(texts, targetLang, apiKey, modelId)
         }
+        val rough = translateBatchWithNeuralPost(texts, targetLang)
+        if (CloudSyncClient.subCostMode == "free" || apiKey.isBlank()) {
+            return rough
+        }
+        val selIdx = rough.indices.filter { idx -> needsSelectivePolish(rough[idx], targetLang) }
+        if (selIdx.isEmpty()) return rough
+        val subset = selIdx.map { rough[it] }
+        val polishedSubset = runCatching {
+            translateBatchWithGemini(subset, targetLang, apiKey, modelId, polishOnly = true)
+        }.getOrNull() ?: return rough
 
-        val prompt = """
-            Cinema subtitle translator: translate each movie dialogue line into $langLabel.
-            Keep concise, idiomatic, easy to read on TV.
-            Return ONLY JSON array: [{"i":0,"t":"..."}]
-            Input:
-            $inputArray
-        """.trimIndent()
+        val merged = rough.toMutableList()
+        for (k in selIdx.indices) {
+            val fixed = polishedSubset.getOrNull(k)?.trim()
+            if (!fixed.isNullOrEmpty()) {
+                merged[selIdx[k]] = fixed
+            }
+        }
+        return merged
+    }
+
+    private fun translateBatchWithGemini(
+        texts: List<String>,
+        targetLang: String,
+        apiKey: String,
+        modelId: String,
+        polishOnly: Boolean = false
+    ): List<String> {
+        val langLabel = SubtitleLanguageCatalog.resolve(targetLang).geminiInstructionName
+        val compactInput = texts.mapIndexed { idx, line ->
+            "$idx|${line.replace('\n', ' ').replace('|', ' ').trim()}"
+        }.joinToString("\n")
+
+        val prompt = if (polishOnly) {
+            """
+                Senior cinema subtitle editor: polish these already-translated $langLabel lines so pronouns/honorifics and phrasing sound natural for TV cinema while keeping exact meaning & indices.
+                Output ONLY plain lines: index|polished subtitle (no JSON, no markdown).
+                Input:
+                $compactInput
+            """.trimIndent()
+        } else {
+            """
+                Cinema subtitle translator: translate each movie dialogue line into $langLabel.
+                Output ONLY plain lines: index|translated subtitle (keep exact indices, no JSON, no markdown).
+                Input:
+                $compactInput
+            """.trimIndent()
+        }
 
         val contentsArray = JSONArray().put(
             JSONObject().put(
@@ -282,7 +343,8 @@ class SubtitleTranslator(
         val cleanKey = apiKey.trim()
         val candidateModels = GeminiAudioSubtitleGenerator.buildFastModelChain(
             preferredModelId = modelId,
-            preferTurboFlash = texts.size <= 26
+            preferTurboFlash = true,
+            economyMode = CloudSyncClient.subCostMode != "full"
         )
 
         var lastErr = "Gemini translation failed"
@@ -298,7 +360,8 @@ class SubtitleTranslator(
                         GeminiAudioSubtitleGenerator.buildLowLatencyGenerationConfig(
                             modelId = activeModel,
                             temperature = 0.15,
-                            includeThinkingConfig = useThinkingCfg
+                            includeThinkingConfig = useThinkingCfg,
+                            jsonOutput = false
                         )
                     )
 
@@ -340,23 +403,34 @@ class SubtitleTranslator(
 
                     val cleaned = rawOutput
                         .removePrefix("```json")
+                        .removePrefix("```text")
                         .removePrefix("```")
                         .removeSuffix("```")
                         .trim()
-                    val jStart = cleaned.indexOf('[')
-                    val jEnd = cleaned.lastIndexOf(']')
-                    val jsonSlice = if (jStart >= 0 && jEnd > jStart) {
-                        cleaned.substring(jStart, jEnd + 1)
-                    } else {
-                        cleaned
-                    }
 
-                    val arr = runCatching { JSONArray(jsonSlice) }.getOrNull() ?: return@use null
-                    val map = HashMap<Int, String>(arr.length())
-                    for (k in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(k) ?: continue
-                        map[obj.optInt("i", k)] = obj.optString("t")
+                    val map = HashMap<Int, String>(texts.size)
+                    for (line in cleaned.lines()) {
+                        val m = Regex("""^\[?(\d+)\]?\s*\|\s*(.+)$""").find(line.trim())
+                        if (m != null) {
+                            val idx = m.groupValues[1].toIntOrNull()
+                            val v = m.groupValues[2].trim()
+                            if (idx != null && v.isNotEmpty()) map[idx] = v
+                        }
                     }
+                    if (map.isEmpty()) {
+                        val jStart = cleaned.indexOf('[')
+                        val jEnd = cleaned.lastIndexOf(']')
+                        if (jStart >= 0 && jEnd > jStart) {
+                            val arr = runCatching { JSONArray(cleaned.substring(jStart, jEnd + 1)) }.getOrNull()
+                            if (arr != null) {
+                                for (k in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(k) ?: continue
+                                    map[obj.optInt("i", k)] = obj.optString("t")
+                                }
+                            }
+                        }
+                    }
+                    if (map.isEmpty()) return@use null
                     texts.indices.map { idx -> map[idx]?.takeIf { it.isNotBlank() } ?: texts[idx] }
                 }
 

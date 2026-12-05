@@ -65,10 +65,14 @@ data class CloudMemberSummary(
 
 data class AdminVaultSnapshot(
     val serverAiReady: Boolean = false,
+    val serverGroqReady: Boolean = false,
     val hasEnvKey: Boolean = false,
     val hasVaultKey: Boolean = false,
     val maskedVaultKey: String = "",
-    val defaultModel: String = "gemini-3-flash-preview",
+    val hasEnvGroqKey: Boolean = false,
+    val hasVaultGroqKey: Boolean = false,
+    val maskedGroqKey: String = "",
+    val defaultModel: String = "gemini-flash-lite-latest",
     val registrationMode: String = "INVITE_ONLY",
     val cachedSubtitlesCount: Int = 0,
     val totalUsers: Int = 0,
@@ -267,7 +271,16 @@ object CloudSyncClient {
     var serverAiReady: Boolean = false
 
     @Volatile
-    var defaultModel: String = "gemini-2.5-flash"
+    var serverGroqReady: Boolean = false
+
+    @Volatile
+    var defaultModel: String = "gemini-flash-lite-latest"
+
+    @Volatile
+    var localGroqApiKey: String = ""
+
+    @Volatile
+    var subCostMode: String = "economy"
 
     @Volatile
     var activeLangCode: String = "en"
@@ -332,15 +345,17 @@ object CloudSyncClient {
             client.newCall(req).execute().use { resp ->
                 val obj = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
                 val ready = obj.optBoolean("serverAiReady", false)
+                val groqReady = obj.optBoolean("serverGroqReady", false)
                 if (resp.isSuccessful && obj.optBoolean("ok", false)) {
                     serverAiReady = ready
+                    serverGroqReady = groqReady
                     val defModel = obj.optString("defaultModel", defaultModel)
                     if (defModel.isNotBlank()) defaultModel = defModel
                 }
                 CloudHealthInfo(
                     ok = resp.isSuccessful && obj.optBoolean("ok", false),
                     serverAiReady = ready,
-                    defaultModel = obj.optString("defaultModel", "gemini-3-flash-preview"),
+                    defaultModel = obj.optString("defaultModel", "gemini-flash-lite-latest"),
                     hasAdmin = obj.optBoolean("hasAdmin", true),
                     registrationMode = obj.optString("registrationMode", "INVITE_ONLY")
                 )
@@ -424,7 +439,7 @@ object CloudSyncClient {
                 dailyAiLimit = u.optInt("dailyAiLimit", 150),
                 todayAiRequests = usage?.optInt("requests", 0) ?: 0,
                 serverAiReady = obj.optBoolean("serverAiReady", serverAiReady),
-                defaultModel = obj.optString("defaultModel", "gemini-2.5-flash")
+                defaultModel = obj.optString("defaultModel", "gemini-flash-lite-latest")
             ).also { applySession(it) }
         }
     }
@@ -472,10 +487,14 @@ object CloudSyncClient {
             val stats = obj.optJSONObject("accountStats")
             AdminVaultSnapshot(
                 serverAiReady = cfg.optBoolean("serverAiReady", false),
+                serverGroqReady = cfg.optBoolean("serverGroqReady", false),
                 hasEnvKey = cfg.optBoolean("hasEnvKey", false),
                 hasVaultKey = cfg.optBoolean("hasVaultKey", false),
                 maskedVaultKey = cfg.optString("maskedVaultKey", ""),
-                defaultModel = cfg.optString("defaultModel", "gemini-3-flash-preview"),
+                hasEnvGroqKey = cfg.optBoolean("hasEnvGroqKey", false),
+                hasVaultGroqKey = cfg.optBoolean("hasVaultGroqKey", false),
+                maskedGroqKey = cfg.optString("maskedGroqKey", ""),
+                defaultModel = cfg.optString("defaultModel", "gemini-flash-lite-latest"),
                 registrationMode = cfg.optString("registrationMode", "INVITE_ONLY"),
                 cachedSubtitlesCount = cfg.optInt("cachedSubtitlesCount", 0),
                 totalUsers = stats?.optInt("totalUsers", users.size) ?: users.size,
@@ -490,12 +509,14 @@ object CloudSyncClient {
 
     suspend fun adminUpdateConfig(
         geminiApiKey: String? = null,
+        groqApiKey: String? = null,
         defaultModel: String? = null,
         registrationMode: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val body = JSONObject().put("action", "updateConfig")
             if (!geminiApiKey.isNullOrBlank()) body.put("geminiApiKey", geminiApiKey.trim())
+            if (!groqApiKey.isNullOrBlank()) body.put("groqApiKey", groqApiKey.trim())
             if (!defaultModel.isNullOrBlank()) body.put("defaultModel", defaultModel.trim())
             if (!registrationMode.isNullOrBlank()) body.put("registrationMode", registrationMode.trim())
             postJson("/api/admin/config", body, requireAuth = true)
@@ -647,6 +668,9 @@ object CloudSyncClient {
             }
             val serverDef = obj.optString("defaultModel", "").trim()
             if (serverDef.isNotEmpty()) defaultModel = serverDef
+            if (list.isNotEmpty()) {
+                com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.cachedLiveModels = list
+            }
             list
         }
     }
@@ -773,10 +797,18 @@ object CloudSyncClient {
                 }
                 val prefLang = activeLangCode.lowercase()
                 val rawName = d.optString("name").trim()
+                val nameOrig = d.optString("nameOrig").trim()
                 val nameVi = d.optString("nameVi").trim()
                 val nameEn = d.optString("nameEn").trim()
+                val nameTh = d.optString("nameTh").trim()
+                val nameZh = d.optString("nameZh").trim()
+                val nameKo = d.optString("nameKo").trim()
+                val resolvedOrig = nameOrig.ifEmpty { d.optString("origin_name").trim() }.ifBlank { movie.originalTitle }
                 val localizedTitle = when {
                     prefLang == "vi" && nameVi.isNotEmpty() -> nameVi
+                    prefLang == "th" && nameTh.isNotEmpty() -> nameTh
+                    prefLang == "zh" && nameZh.isNotEmpty() -> nameZh
+                    prefLang == "ko" && nameKo.isNotEmpty() -> nameKo
                     prefLang != "zh" && nameEn.isNotEmpty() -> nameEn
                     rawName.isNotEmpty() -> rawName
                     else -> movie.title
@@ -791,7 +823,12 @@ object CloudSyncClient {
 
                 movie.copy(
                     title = localizedTitle,
-                    originalTitle = d.optString("origin_name").ifBlank { movie.originalTitle },
+                    originalTitle = resolvedOrig,
+                    titleEn = nameEn.ifBlank { movie.titleEn },
+                    titleVi = nameVi.ifBlank { movie.titleVi },
+                    titleTh = nameTh.ifBlank { movie.titleTh },
+                    titleZh = nameZh.ifBlank { movie.titleZh },
+                    titleKo = nameKo.ifBlank { movie.titleKo },
                     description = localizedDesc,
                     duration = d.optString("time").ifBlank { movie.duration },
                     imdbId = d.optString("imdbId").ifBlank { movie.imdbId },
@@ -808,11 +845,18 @@ object CloudSyncClient {
             val m = arr.optJSONObject(i) ?: continue
             val slug = m.optString("slug").trim()
             val rawName = m.optString("name").trim()
+            val nameOrig = m.optString("nameOrig").trim()
             val nameVi = m.optString("nameVi").trim()
             val nameEn = m.optString("nameEn").trim()
+            val nameTh = m.optString("nameTh").trim()
+            val nameZh = m.optString("nameZh").trim()
+            val nameKo = m.optString("nameKo").trim()
             val prefLang = activeLangCode.lowercase()
             val name = when {
                 prefLang == "vi" && nameVi.isNotEmpty() -> nameVi
+                prefLang == "th" && nameTh.isNotEmpty() -> nameTh
+                prefLang == "zh" && nameZh.isNotEmpty() -> nameZh
+                prefLang == "ko" && nameKo.isNotEmpty() -> nameKo
                 prefLang != "zh" && nameEn.isNotEmpty() -> nameEn
                 else -> rawName
             }.ifBlank { rawName }
@@ -867,7 +911,12 @@ object CloudSyncClient {
                 MovieItem(
                     id = itemId,
                     title = name,
-                    originalTitle = m.optString("origin_name").trim(),
+                    originalTitle = nameOrig.ifEmpty { m.optString("origin_name").trim() },
+                    titleEn = nameEn,
+                    titleVi = nameVi,
+                    titleTh = nameTh,
+                    titleZh = nameZh,
+                    titleKo = nameKo,
                     year = m.optString("year").trim(),
                     country = countryCat,
                     genre = genres,
@@ -1709,7 +1758,10 @@ object CloudSyncClient {
         return runCatching {
             val arr = JSONArray()
             texts.forEach { arr.put(it) }
+            val mode = if (subCostMode == "economy") "hybrid" else if (subCostMode == "free") "free" else "translate"
             val payload = JSONObject()
+                .put("mode", mode)
+                .put("costMode", subCostMode)
                 .put("texts", arr)
                 .put("targetLang", targetLang)
                 .put("model", modelId.ifBlank { defaultModel })
@@ -1784,9 +1836,13 @@ object CloudSyncClient {
                 .put("chunkStartOffsetMs", chunkStartOffsetMs)
                 .put("chunkDurationMs", chunkDurationMs)
                 .put("targetLang", targetLang)
+                .put("costMode", subCostMode)
                 .put("model", modelId.ifBlank { defaultModel })
-                .put("preferTurboFlash", preferTurboFlash)
+                .put("preferTurboFlash", preferTurboFlash || subCostMode != "full")
                 .put("retrySensitive", retrySensitive)
+            if (localGroqApiKey.trim().length >= 15) {
+                payload.put("groqApiKey", localGroqApiKey.trim())
+            }
             if (previousLines.isNotEmpty()) {
                 val prevArr = JSONArray()
                 previousLines.takeLast(5).forEach { prevArr.put(it.take(120)) }

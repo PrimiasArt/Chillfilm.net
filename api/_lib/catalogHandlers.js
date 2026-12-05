@@ -11,11 +11,14 @@ import {
   seedVerifiedBuiltinSources,
 } from './crawler.js';
 import {
+  cleanLocalizedViTitle,
   fetchArchiveCinema,
   fetchFromDynamicSource,
   fetchJsonSafe,
   fetchM3uCinemaList,
+  fetchNguonCList,
   fetchPhimApiList,
+  fetchWikimediaCinema,
   getCustomBlockedTerms,
   GLOBAL_COUNTRIES,
   listDynamicSources,
@@ -23,6 +26,7 @@ import {
   PHIM_API,
   resolveArchiveDetail,
   resolveMacCmsDetail,
+  resolveNguonCDetail,
   stripHtml,
 } from './sources.js';
 
@@ -108,9 +112,14 @@ async function enrichHeroMovie(movie, blockedTerms) {
     : movie.countries;
   const imdbId = String(m.imdb?.id || '').startsWith('tt') ? String(m.imdb.id) : movie.imdbId;
   const voteAvg = Number(m.tmdb?.vote_average || movie.tmdbScore || 0);
+  const rawName = String(m.name || movie.name || '').trim();
+  const rawOrig = String(m.origin_name || movie.origin_name || '').trim();
+  const cleanVi = cleanLocalizedViTitle(rawName, rawOrig);
   return {
     ...movie,
-    origin_name: String(m.origin_name || movie.origin_name || '').trim(),
+    name: cleanVi || rawName,
+    nameVi: movie.nameVi || cleanVi || rawName,
+    origin_name: rawOrig || cleanVi,
     backdrop: normalizeImage(m.thumb_url || m.poster_url || movie.backdrop),
     poster: normalizeImage(m.poster_url || m.thumb_url || movie.poster),
     quality: String(m.quality || movie.quality || 'FHD').trim(),
@@ -192,15 +201,16 @@ export async function handleCatalogFeed(request) {
       fetchArchiveCinema({ rows: 18, page: 1, blockedTerms }),
       fetchJsonSafe(NGUONC_API, 5000),
       Promise.all(
-        healthyDynamicSources.slice(0, 7).map(async (src) => {
+        healthyDynamicSources.slice(0, 12).map(async (src) => {
           // Prefer instant pre-crawled Neon Postgres rows (<30ms); live-fetch fallback only on first boot!
           const cachedFromDb = filterSafeMovies(crawled.bySourceId.get(src.id) || [], blockedTerms);
           const movies = cachedFromDb.length >= 6
             ? cachedFromDb
             : await fetchFromDynamicSource(src, { page: 1, blockedTerms });
-          const icon = src.sourceType === 'M3U_PLAYLIST' ? '📡' : '🌐';
+          const icon = src.sourceType === 'M3U_PLAYLIST' ? '📡' : src.sourceType === 'WIKIMEDIA_CINEMA' ? '🏛' : '🌐';
           return {
             id: `src_${src.id}`,
+            sourceId: src.id,
             customTitle: `${icon} ${src.name}`,
             isTopTen: false,
             movies: movies.slice(0, 20),
@@ -306,9 +316,14 @@ export async function handleCatalogFeed(request) {
         safeFilter: 'VN_SFW_HARD_GUARD',
         sources: [
           'KKPhim v3 (36 Countries)',
-          'NguonC Trending Signal',
+          'NguonC Multi-Country Cinema',
           'Internet Archive World Cinema',
+          'Wikimedia Public Cinema',
           ...healthyDynamicSources.map((s) => s.name),
+        ],
+        sourceDirectory: [
+          { id: 'core_kkphim', name: 'KKPhim v3 (36 Countries)', sourceType: 'PHIMAPI_JSON' },
+          ...healthyDynamicSources.map((s) => ({ id: s.id, name: s.name, sourceType: s.sourceType })),
         ],
         crawlerStatus: {
           schedule: 'Every 3h (VN)',
@@ -393,22 +408,23 @@ export async function handleCatalogBrowse(request) {
         return cachedJsonResponse({ ok: true, mode: 'suggest', query: q, count: items.length, items: items.slice(0, limitNum) }, 180, 900);
       }
 
-      const [dbHits, phimHits, archiveHits, dynamicHits] = await Promise.all([
+      const [dbHits, phimHits, nguonHits, archiveHits, dynamicHits] = await Promise.all([
         withSoftTimeout(searchCrawledCatalog({ query: q, page, limit: 24, blockedTerms }), 2400, []),
         withSoftTimeout(
           fetchPhimApiList(`${PHIM_API}/v1/api/tim-kiem?keyword=${encodeURIComponent(q)}&page=${page}&limit=24`, blockedTerms, { timeoutMs: 3800 }),
           4000,
           []
         ),
+        withSoftTimeout(fetchNguonCList({ query: q, page, blockedTerms, timeoutMs: 3200 }), 3400, []),
         withSoftTimeout(fetchArchiveCinema({ query: q, page, rows: 12, blockedTerms }), 2600, []),
         Promise.all(
-          dynamicSources.slice(0, 5).map((src) =>
+          dynamicSources.slice(0, 8).map((src) =>
             withSoftTimeout(fetchFromDynamicSource(src, { query: q, page, blockedTerms }), 2600, [])
           )
         ),
       ]);
       const seen = new Set();
-      for (const m of [...phimHits, ...dbHits, ...dynamicHits.flat(), ...archiveHits]) {
+      for (const m of [...phimHits, ...dbHits, ...nguonHits, ...dynamicHits.flat(), ...archiveHits]) {
         const key = `${m.source || 'phimapi'}::${m.sourceId || ''}::${m.slug}`;
         if (!seen.has(key)) {
           seen.add(key);
@@ -436,6 +452,10 @@ export async function handleCatalogBrowse(request) {
       }
     } else if (category === 'archive') {
       items = await fetchArchiveCinema({ country, page, rows: 24, blockedTerms });
+    } else if (category === 'wikimedia') {
+      items = await fetchWikimediaCinema({ limit: 24, blockedTerms });
+    } else if (category === 'nguonc') {
+      items = await fetchNguonCList({ country, page, blockedTerms });
     } else if (category === 'iptv') {
       items = await fetchM3uCinemaList(IPTV_MOVIES_URL, {
         sourceId: 'iptv_movies',
@@ -488,20 +508,45 @@ export async function handleCatalogBrowse(request) {
       }
       items = merged;
     } else if (country) {
-      const [phimCountry, archCountry] = await Promise.all([
+      const countryInfo = GLOBAL_COUNTRIES.find((c) => c.slug === country);
+      const [phimCountry, nguonCountry, dbCountry, archCountry] = await Promise.all([
         fetchPhimApiList(
           `${PHIM_API}/v1/api/quoc-gia/${encodeURIComponent(country)}?page=${page}&sort_field=modified.time&sort_type=desc&limit=24`,
           blockedTerms
         ),
+        withSoftTimeout(fetchNguonCList({ country, page, blockedTerms, timeoutMs: 3200 }), 3400, []),
+        countryInfo
+          ? withSoftTimeout(searchCrawledCatalog({ country: countryInfo.name.split(' ')[0], page, limit: 16, blockedTerms }), 2000, [])
+          : Promise.resolve([]),
         page === 1 ? fetchArchiveCinema({ country, page: 1, rows: 8, blockedTerms }) : Promise.resolve([]),
       ]);
-      items = [...phimCountry, ...archCountry];
+      const seenC = new Set();
+      items = [];
+      for (const m of [...phimCountry, ...dbCountry, ...nguonCountry, ...archCountry]) {
+        const k = `${m.source || 'phimapi'}::${m.slug}`;
+        if (!seenC.has(k)) {
+          seenC.add(k);
+          items.push(m);
+        }
+      }
     } else if (category) {
       const safeCat = ['phim-le', 'phim-bo', 'hoat-hinh', 'tv-shows'].includes(category) ? category : 'phim-le';
-      items = await fetchPhimApiList(
-        `${PHIM_API}/v1/api/danh-sach/${safeCat}?page=${page}&sort_field=modified.time&sort_type=desc&limit=24`,
-        blockedTerms
-      );
+      const [phimCat, nguonCat] = await Promise.all([
+        fetchPhimApiList(
+          `${PHIM_API}/v1/api/danh-sach/${safeCat}?page=${page}&sort_field=modified.time&sort_type=desc&limit=24`,
+          blockedTerms
+        ),
+        withSoftTimeout(fetchNguonCList({ category: safeCat, page, blockedTerms, timeoutMs: 3200 }), 3400, []),
+      ]);
+      const seenCat = new Set();
+      items = [];
+      for (const m of [...phimCat, ...nguonCat]) {
+        const k = `${m.source || 'phimapi'}::${m.slug}`;
+        if (!seenCat.has(k)) {
+          seenCat.add(k);
+          items.push(m);
+        }
+      }
     } else {
       items = await fetchPhimApiList(`${PHIM_API}/danh-sach/phim-moi-cap-nhat-v3?page=${page}`, blockedTerms);
     }
@@ -533,6 +578,111 @@ export async function handleCatalogBrowse(request) {
   }
 }
 
+async function fetchCrossSourceBackupServers({
+  slug = '',
+  originTitle = '',
+  viTitle = '',
+  year = '',
+  excludeSource = '',
+  excludeSourceId = '',
+  existingStreamUrls = new Set(),
+  blockedTerms = [],
+} = {}) {
+  const backupServers = [];
+  const stripSeasonTag = (s) => String(s || '').replace(/\s*\((?:season|phần|phan|part|tập)\s*\d+[^)]*\)/gi, '').trim();
+  const cleanOrig = stripSeasonTag(originTitle);
+  const cleanVi = stripSeasonTag(viTitle);
+  const yearStr = String(year || '').slice(0, 4);
+
+  const normMatch = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, '');
+
+  const origNorm = normMatch(cleanOrig);
+  const viNorm = normMatch(cleanVi);
+  if (!origNorm && !viNorm && !slug) return [];
+
+  const tasks = [];
+
+  // 1. If primary is NOT phimapi (e.g. MacCMS or NguonC), probe KKPhim for matching Vietnamese/International HLS servers
+  if (excludeSource !== 'phimapi' && (slug || cleanOrig || cleanVi)) {
+    tasks.push((async () => {
+      let kk = slug && !/^\d+$/.test(slug)
+        ? await fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(slug)}`, 1500)
+        : null;
+      if (!kk?.episodes?.length && (cleanOrig || cleanVi)) {
+        const kw = cleanOrig || cleanVi;
+        const sr = await fetchJsonSafe(`${PHIM_API}/v1/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=4`, 1400);
+        const list = sr?.data?.items || sr?.items || [];
+        const hit = list.find((c) => {
+          const co = normMatch(c?.origin_name);
+          const cv = normMatch(c?.name);
+          const yrOk = !yearStr || !c?.year || Math.abs(Number(c.year) - Number(yearStr)) <= 1;
+          return yrOk && ((origNorm && co === origNorm) || (viNorm && cv === viNorm));
+        });
+        if (hit?.slug) {
+          kk = await fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(hit.slug)}`, 1400);
+        }
+      }
+      if (kk?.movie && !isBlockedContent(kk.movie, blockedTerms) && Array.isArray(kk.episodes)) {
+        for (const srv of kk.episodes) {
+          const eps = (srv?.server_data || []).filter((e) => e?.link_m3u8 && !existingStreamUrls.has(e.link_m3u8));
+          if (eps.length) {
+            eps.forEach((e) => existingStreamUrls.add(e.link_m3u8));
+            backupServers.push({
+              server_name: `KKPhim • ${srv.server_name || 'Backup'}`,
+              episodes: eps,
+            });
+          }
+        }
+      }
+    })());
+  }
+
+  // 2. Probe top 3 ultra-fast MacCMS sources by original title / Neon index
+  if (cleanOrig && cleanOrig.length >= 2) {
+    tasks.push((async () => {
+      const dyn = await listDynamicSources({ onlyEnabled: true, skipOffline: true });
+      const fastMac = dyn
+        .filter((s) => (s.sourceType === 'MACCMS_JSON' || s.sourceType === 'MACCMS_V10') && s.id !== excludeSourceId)
+        .slice(0, 3);
+      await Promise.allSettled(
+        fastMac.map(async (src) => {
+          const sep = src.baseUrl.includes('?') ? '&' : '?';
+          const url = `${src.baseUrl}${sep}ac=detail&wd=${encodeURIComponent(cleanOrig)}`;
+          const json = await fetchJsonSafe(url, 1500);
+          const hit = (Array.isArray(json?.list) ? json.list : []).find((v) => {
+            if (!v || !String(v.vod_play_url || '').includes('.m3u8')) return false;
+            const yrOk = !yearStr || !v.vod_year || Math.abs(Number(String(v.vod_year).slice(0, 4)) - Number(yearStr)) <= 1;
+            if (!yrOk) return false;
+            const vn = normMatch(v.vod_name);
+            const vs = normMatch(v.vod_sub);
+            return (origNorm && (vn === origNorm || vs.includes(origNorm))) || (viNorm && vn === viNorm);
+          });
+          if (!hit) return;
+          const det = await resolveMacCmsDetail(src, String(hit.vod_id), blockedTerms);
+          if (det && !det.blocked && Array.isArray(det.servers)) {
+            for (const srv of det.servers.slice(0, 1)) {
+              const eps = (srv.episodes || []).filter((e) => e.link_m3u8 && !existingStreamUrls.has(e.link_m3u8));
+              if (eps.length) {
+                eps.forEach((e) => existingStreamUrls.add(e.link_m3u8));
+                backupServers.push({
+                  server_name: `🌐 ${src.name}`,
+                  episodes: eps,
+                });
+              }
+            }
+          }
+        })
+      );
+    })());
+  }
+
+  await Promise.allSettled(tasks);
+  return backupServers.slice(0, 4);
+}
+
 async function resolveMacCmsDetailEnriched(target, slug, blockedTerms) {
   const key = `maccms::${target.id}::${slug}`;
   const normSlug = normalizeMovieSlug(slug);
@@ -544,7 +694,7 @@ async function resolveMacCmsDetailEnriched(target, slug, blockedTerms) {
         await ensureSchema();
         const sql = getSql();
         const [rows, gRows] = await Promise.all([
-          sql`SELECT name_en, name_vi, content_en, content_vi, genres_json, countries_json FROM nki_catalog_items WHERE item_key = ${key} LIMIT 1`,
+          sql`SELECT name_orig, name_en, name_vi, name_th, name_zh, name_ko, content_en, content_vi, genres_json, countries_json FROM nki_catalog_items WHERE item_key = ${key} LIMIT 1`,
           sql`SELECT glossary_json FROM nki_movie_glossaries WHERE movie_slug = ${normSlug} LIMIT 1`,
         ]);
         return { cachedMeta: rows?.[0] || null, glossary: gRows?.[0]?.glossary_json || null };
@@ -556,23 +706,45 @@ async function resolveMacCmsDetailEnriched(target, slug, blockedTerms) {
   if (!detail) return null;
   if (detail.blocked) return { blocked: true };
   const { cachedMeta, glossary } = dbBundle;
-  const similar = await withSoftTimeout(
-    findSimilarMovies({
-      slug,
-      genres: Array.isArray(cachedMeta?.genres_json) ? cachedMeta.genres_json : [],
-      countries: Array.isArray(cachedMeta?.countries_json) ? cachedMeta.countries_json : [],
-      limit: 10,
-      blockedTerms,
-    }),
-    1200,
-    []
-  );
+  const existingUrls = new Set((detail.servers || []).flatMap((s) => (s.episodes || []).map((e) => e.link_m3u8)));
+  const [similar, backupServers] = await Promise.all([
+    withSoftTimeout(
+      findSimilarMovies({
+        slug,
+        genres: Array.isArray(cachedMeta?.genres_json) ? cachedMeta.genres_json : [],
+        countries: Array.isArray(cachedMeta?.countries_json) ? cachedMeta.countries_json : [],
+        limit: 10,
+        blockedTerms,
+      }),
+      1200,
+      []
+    ),
+    withSoftTimeout(
+      fetchCrossSourceBackupServers({
+        originTitle: cachedMeta?.name_orig || detail.origin_name || detail.name,
+        viTitle: cachedMeta?.name_vi || '',
+        year: detail.year,
+        excludeSource: 'maccms',
+        excludeSourceId: target.id,
+        existingStreamUrls: existingUrls,
+        blockedTerms,
+      }),
+      1600,
+      []
+    ),
+  ]);
   return {
     ...detail,
+    origin_name: cachedMeta?.name_orig || detail.origin_name || detail.name,
+    nameOrig: cachedMeta?.name_orig || detail.origin_name || '',
     nameEn: cachedMeta?.name_en || '',
     nameVi: cachedMeta?.name_vi || '',
+    nameTh: cachedMeta?.name_th || '',
+    nameZh: cachedMeta?.name_zh || detail.nameZh || '',
+    nameKo: cachedMeta?.name_ko || '',
     contentEn: cachedMeta?.content_en || '',
     contentVi: cachedMeta?.content_vi || '',
+    servers: [...(detail.servers || []), ...(backupServers || [])],
     glossary,
     similar,
   };
@@ -605,6 +777,9 @@ async function autoResolveBySlugFallback(slug, blockedTerms) {
           const det = await resolveMacCmsDetailEnriched(target, slug, blockedTerms);
           if (det) return det;
         }
+      } else if (r.source === 'nguonc') {
+        const det = await resolveNguonCDetail(slug, { sourceId: r.source_id || 'builtin_nguonc', blockedTerms });
+        if (det) return det;
       } else if (r.source === 'archive') {
         const det = await resolveArchiveDetail(slug, blockedTerms);
         if (det) return det;
@@ -614,7 +789,7 @@ async function autoResolveBySlugFallback(slug, blockedTerms) {
 
   // 2. Numeric vod_id (e.g. `174008`) -> probe verified MacCMS sources in parallel!
   if (/^\d{2,10}$/.test(slug)) {
-    const macSources = sources.filter((s) => s.sourceType === 'MACCMS_V10');
+    const macSources = sources.filter((s) => s.sourceType === 'MACCMS_JSON' || s.sourceType === 'MACCMS_V10');
     const results = await Promise.all(
       macSources.map(async (src) => {
         try {
@@ -657,6 +832,44 @@ export async function handleCatalogDetail(request) {
           'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=1200',
         },
       });
+    }
+
+    if (source === 'nguonc') {
+      await seedVerifiedBuiltinSources();
+      const sources = await listDynamicSources({ onlyEnabled: false });
+      const target = sources.find((s) => s.id === sourceId);
+      const detail = await resolveNguonCDetail(slug, {
+        baseUrl: target?.baseUrl || undefined,
+        sourceId: target?.id || sourceId || 'builtin_nguonc',
+        blockedTerms,
+      });
+      if (!detail) return jsonResponse({ error: 'NguonC movie not found' }, 404);
+      if (detail.blocked) return jsonResponse({ error: 'Content blocked by VN-Safe anti-porn policy' }, 403);
+      const existingUrls = new Set((detail.servers || []).flatMap((s) => (s.episodes || []).map((e) => e.link_m3u8)));
+      const [similar, backupServers] = await Promise.all([
+        withSoftTimeout(findSimilarMovies({ slug, genres: detail.genres || [], countries: detail.countries || [], limit: 10, blockedTerms }), 1200, []),
+        withSoftTimeout(
+          fetchCrossSourceBackupServers({
+            slug,
+            originTitle: detail.origin_name,
+            viTitle: detail.nameVi || detail.name,
+            year: detail.year,
+            excludeSource: 'nguonc',
+            existingStreamUrls: existingUrls,
+            blockedTerms,
+          }),
+          1600,
+          []
+        ),
+      ]);
+      return cachedJsonResponse({
+        ok: true,
+        detail: {
+          ...detail,
+          servers: [...(detail.servers || []), ...(backupServers || [])],
+          similar,
+        },
+      }, 300, 1800);
     }
 
     if (source === 'maccms' || source === 'phimapi_custom') {
@@ -719,21 +932,26 @@ export async function handleCatalogDetail(request) {
       if (recovered) return cachedJsonResponse({ ok: true, detail: recovered }, 300, 1800);
     }
 
-    // Parallelize PhimAPI detail fetch + saved AI Glossary lookup!
+    // Parallelize PhimAPI detail fetch + saved AI Glossary + cached multilingual titles lookup!
     const normSlug = normalizeMovieSlug(slug);
-    const [json, glossaryInit] = await Promise.all([
+    const [json, dbExtra] = await Promise.all([
       fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(slug)}`, 6000),
       (async () => {
         try {
           await ensureSchema();
           const sql = getSql();
-          const gRows = await sql`SELECT glossary_json FROM nki_movie_glossaries WHERE movie_slug = ${normSlug} LIMIT 1`;
-          return gRows?.[0]?.glossary_json || null;
+          const [gRows, cRows] = await Promise.all([
+            sql`SELECT glossary_json FROM nki_movie_glossaries WHERE movie_slug = ${normSlug} LIMIT 1`,
+            sql`SELECT name_orig, name_en, name_vi, name_th, name_zh, name_ko FROM nki_catalog_items WHERE slug = ${slug} LIMIT 1`,
+          ]);
+          return { glossary: gRows?.[0]?.glossary_json || null, cachedTitles: cRows?.[0] || null };
         } catch {
-          return null;
+          return { glossary: null, cachedTitles: null };
         }
       })(),
     ]);
+    const glossaryInit = dbExtra.glossary;
+    const cachedTitles = dbExtra.cachedTitles;
     const m = json?.movie;
     if (!m || typeof m !== 'object' || (!m.name && !m.slug)) {
       // Fallback: check Neon catalog index (Archive / MacCMS) before returning 404!
@@ -766,25 +984,48 @@ export async function handleCatalogDetail(request) {
     const voteAvg = Number(m.tmdb?.vote_average || 0);
     const glossary = glossaryInit;
 
-    const similar = await withSoftTimeout(
-      findSimilarMovies({
-        slug: m.slug || slug,
-        genres,
-        countries,
-        limit: 10,
-        blockedTerms,
-      }),
-      1200,
-      []
-    );
+    const cleanViName = cleanLocalizedViTitle(m.name || slug, m.origin_name || '');
+    const existingUrls = new Set(servers.flatMap((s) => (s.episodes || []).map((e) => e.link_m3u8)));
+    const [similar, backupServers] = await Promise.all([
+      withSoftTimeout(
+        findSimilarMovies({
+          slug: m.slug || slug,
+          genres,
+          countries,
+          limit: 10,
+          blockedTerms,
+        }),
+        1200,
+        []
+      ),
+      withSoftTimeout(
+        fetchCrossSourceBackupServers({
+          slug: m.slug || slug,
+          originTitle: m.origin_name || '',
+          viTitle: cleanViName,
+          year: m.year ? String(m.year) : '',
+          excludeSource: 'phimapi',
+          existingStreamUrls: existingUrls,
+          blockedTerms,
+        }),
+        1600,
+        []
+      ),
+    ]);
 
     return cachedJsonResponse({
       ok: true,
       detail: {
         slug: m.slug || slug,
         source: 'phimapi',
-        name: m.name || slug,
-        origin_name: m.origin_name || '',
+        name: cleanViName || m.name || slug,
+        nameOrig: cachedTitles?.name_orig || m.origin_name || '',
+        nameEn: cachedTitles?.name_en || m.origin_name || '',
+        nameVi: cachedTitles?.name_vi || cleanViName || m.name || '',
+        nameTh: cachedTitles?.name_th || '',
+        nameZh: cachedTitles?.name_zh || '',
+        nameKo: cachedTitles?.name_ko || '',
+        origin_name: cachedTitles?.name_orig || m.origin_name || cleanViName || m.name || '',
         year: m.year ? String(m.year) : '',
         quality: m.quality || 'FHD',
         episode_current: String(m.episode_current || (servers[0]?.episodes?.length ? `Tập ${servers[0].episodes.length}` : 'Full')),
@@ -801,7 +1042,7 @@ export async function handleCatalogDetail(request) {
         glossary,
         poster: normalizeImage(m.poster_url || m.thumb_url),
         backdrop: normalizeImage(m.thumb_url || m.poster_url),
-        servers,
+        servers: [...servers, ...(backupServers || [])],
         similar,
       },
     }, 300, 1800);
@@ -1141,7 +1382,7 @@ export async function handleCatalogGlossary(request) {
       genres,
       targetLang,
       apiKey: aiCfg.apiKey,
-      preferredModel: aiCfg.defaultModel || 'gemini-2.5-flash',
+      preferredModel: aiCfg.defaultModel || 'gemini-flash-lite-latest',
     });
 
     if (glossary.terms.length > 0 || glossary.tone) {
@@ -1182,7 +1423,7 @@ export async function handleCatalogAiSearch(request) {
 
     const aiCfg = await getServerGeminiConfig();
     const parsed = aiCfg?.apiKey
-      ? await parseAiVibeSearchQuery({ query, apiKey: aiCfg.apiKey, preferredModel: aiCfg.defaultModel || 'gemini-2.5-flash' })
+      ? await parseAiVibeSearchQuery({ query, apiKey: aiCfg.apiKey, preferredModel: aiCfg.defaultModel || 'gemini-flash-lite-latest' })
       : { keywords: [query], genre: '', country: '', minYear: 0, vibeSummary: `Đang tìm kiếm "${query}"...` };
 
     const gMap = parsed.genre ? GENRE_MAP_PHIMAPI[parsed.genre] : null;

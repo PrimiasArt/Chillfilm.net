@@ -64,6 +64,8 @@ import com.phyll.filmhub.offline.OfflineDownloadStatus
 import com.phyll.filmhub.offline.OfflineEpisodeRecord
 import com.phyll.filmhub.ui.DetailSubPreTranslateState
 import com.phyll.filmhub.ui.i18n.LocalAppStrings
+import com.phyll.filmhub.ui.i18n.primaryOriginalTitle
+import com.phyll.filmhub.ui.i18n.rememberTranslatedMovieSubtitle
 import com.phyll.filmhub.ui.theme.BrandEmeraldVioletBrush
 import com.phyll.filmhub.ui.theme.CinemaGlass
 import com.phyll.filmhub.ui.theme.CinemaGlassBorder
@@ -111,6 +113,8 @@ fun DetailScreen(
 ) {
     val isTv = LocalIsTvMode.current
     val s = LocalAppStrings.current
+    val origTitle = movie.primaryOriginalTitle()
+    val translatedSub = rememberTranslatedMovieSubtitle(movie)
     val playFocusRequester = remember { FocusRequester() }
     var selectedServerIndex by remember(movie.id) { mutableIntStateOf(0) }
     var expandDescription by remember(movie.id) { mutableStateOf(false) }
@@ -347,7 +351,7 @@ fun DetailScreen(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = movie.title,
+                        text = origTitle,
                         color = TextPrimary,
                         fontSize = if (isWide) 25.sp else 19.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -355,12 +359,13 @@ fun DetailScreen(
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    if (movie.originalTitle.isNotBlank() && !movie.originalTitle.equals(movie.title, ignoreCase = true)) {
+                    if (translatedSub.isNotBlank()) {
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = movie.originalTitle,
-                            color = TextSecondary,
-                            fontSize = 12.sp,
+                            text = translatedSub,
+                            color = EmeraldNeon,
+                            fontSize = if (isWide) 15.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )

@@ -163,6 +163,8 @@ import com.phyll.filmhub.ui.components.WatchPartyPlayerOverlay
 import com.phyll.filmhub.ui.components.WatchPartySyncCommand
 import com.phyll.filmhub.ui.components.WatchPartyUiState
 import com.phyll.filmhub.ui.i18n.LocalAppStrings
+import com.phyll.filmhub.ui.i18n.primaryOriginalTitle
+import com.phyll.filmhub.ui.i18n.rememberTranslatedMovieSubtitle
 import com.phyll.filmhub.ui.theme.AmberBoost
 import com.phyll.filmhub.ui.theme.BrandEmeraldVioletBrush
 import com.phyll.filmhub.ui.theme.BrandNeonGlassBorderBrush
@@ -1669,7 +1671,7 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
-                        text = movie.title,
+                        text = movie.primaryOriginalTitle(),
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1869,9 +1871,11 @@ fun PlayerScreen(
 
                         Spacer(modifier = Modifier.width(10.dp))
 
+                        val hudOrigTitle = movie.primaryOriginalTitle()
+                        val hudSubTitle = rememberTranslatedMovieSubtitle(movie)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = movie.title,
+                                text = if (hudSubTitle.isNotBlank()) "$hudOrigTitle ($hudSubTitle)" else hudOrigTitle,
                                 color = TextPrimary,
                                 fontSize = if (isTv) 16.sp else 13.5.sp,
                                 fontWeight = FontWeight.ExtraBold,

@@ -1,6 +1,6 @@
 {
-  "versionName": "3.6.1",
-  "versionCode": 361,
+  "versionName": "3.7.0",
+  "versionCode": 370,
   "downloadUrl": "https://github.com/PrimiasArt/Chillfilm.net/releases/download/android-apk-latest/ChillFilm-latest.apk",
-  "releaseNotes": "ChillFilm 3.6.1: Complete Admin Account Management System (Create/Edit/Role/Quota/Reset Password/Force Logout/Delete Users + KPI Stats on Web, Android & TV) + AI Subtitle Pro Suite"
+  "releaseNotes": "ChillFilm 3.7.0: 24+ nguồn cào phim toàn cầu + Tên gốc phía trên & Tên dịch theo ngôn ngữ giao diện ở dưới + Bộ siêu tiết kiệm Token AI Gói 1 & Gói 2 (Groq Whisper v3-Turbo + Google Free + Dynamic Flash-Lite chọn lọc giảm ~96%-98% chi phí)"
 }

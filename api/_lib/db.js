@@ -3,7 +3,7 @@ import { neon } from '@neondatabase/serverless';
 
 let _sql = null;
 let _schemaReadyPromise = null;
-const SCHEMA_VERSION_MARKER = 'v18';
+const SCHEMA_VERSION_MARKER = 'v19';
 const _vaultCache = new Map(); // key -> { value, expiresAt }
 const VAULT_CACHE_TTL_MS = 60_000;
 let _geminiCfgCache = null; // { data, expiresAt }
@@ -164,6 +164,10 @@ export async function ensureSchema() {
           last_verified_at BIGINT NOT NULL,
           name_en TEXT NOT NULL DEFAULT '',
           name_vi TEXT NOT NULL DEFAULT '',
+          name_orig TEXT NOT NULL DEFAULT '',
+          name_th TEXT NOT NULL DEFAULT '',
+          name_zh TEXT NOT NULL DEFAULT '',
+          name_ko TEXT NOT NULL DEFAULT '',
           content_en TEXT NOT NULL DEFAULT '',
           content_vi TEXT NOT NULL DEFAULT ''
         )
@@ -246,6 +250,10 @@ export async function ensureSchema() {
       sql`ALTER TABLE nki_sources ADD COLUMN IF NOT EXISTS total_remote INT NOT NULL DEFAULT 0`,
       sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS name_en TEXT NOT NULL DEFAULT ''`,
       sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS name_vi TEXT NOT NULL DEFAULT ''`,
+      sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS name_orig TEXT NOT NULL DEFAULT ''`,
+      sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS name_th TEXT NOT NULL DEFAULT ''`,
+      sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS name_zh TEXT NOT NULL DEFAULT ''`,
+      sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS name_ko TEXT NOT NULL DEFAULT ''`,
       sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS content_en TEXT NOT NULL DEFAULT ''`,
       sql`ALTER TABLE nki_catalog_items ADD COLUMN IF NOT EXISTS content_vi TEXT NOT NULL DEFAULT ''`,
       sql`ALTER TABLE nki_my_list ADD COLUMN IF NOT EXISTS last_known_episode TEXT NOT NULL DEFAULT ''`,
@@ -427,7 +435,7 @@ export async function getServerGeminiConfig({ bypassCache = false } = {}) {
   }
   await ensureSchema();
   const sql = getSql();
-  const keys = ['gemini_api_key', 'default_gemini_model', 'registration_mode'];
+  const keys = ['gemini_api_key', 'groq_api_key', 'default_gemini_model', 'registration_mode'];
   const rows = await sql`SELECT key, value_encrypted FROM nki_config WHERE key = ANY(${keys})`;
   const map = {};
   for (const r of rows || []) {
@@ -438,16 +446,23 @@ export async function getServerGeminiConfig({ bypassCache = false } = {}) {
     }
   }
   const vaultKey = map.gemini_api_key || '';
+  const vaultGroqKey = map.groq_api_key || '';
   const defaultModel = map.default_gemini_model || '';
   const regMode = map.registration_mode || '';
   const envKey = String(process.env.GEMINI_API_KEY || '').trim();
+  const envGroqKey = String(process.env.GROQ_API_KEY || '').trim();
   const effectiveKey = vaultKey || envKey;
+  const effectiveGroqKey = vaultGroqKey || envGroqKey;
   const data = {
     apiKey: effectiveKey,
     hasVaultKey: Boolean(vaultKey),
     hasEnvKey: Boolean(envKey),
     maskedVaultKey: maskSecret(vaultKey),
-    defaultModel: defaultModel || 'gemini-2.5-flash',
+    groqApiKey: effectiveGroqKey,
+    hasVaultGroqKey: Boolean(vaultGroqKey),
+    hasEnvGroqKey: Boolean(envGroqKey),
+    maskedGroqKey: maskSecret(vaultGroqKey),
+    defaultModel: defaultModel || 'gemini-flash-latest',
     registrationMode: regMode === 'OPEN' ? 'OPEN' : 'INVITE_ONLY',
   };
   _geminiCfgCache = { data, expiresAt: Date.now() + VAULT_CACHE_TTL_MS };
