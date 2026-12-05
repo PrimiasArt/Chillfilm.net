@@ -1242,7 +1242,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleMyList(movie: MovieItem) {
         val (added, cloudItem, removedKeys) = prefs.toggleMyListWithRemovedKeys(movie)
-        showBanner(if (added) "❤️ Đã lưu \"${movie.title}\" vào Yêu thích" else "🗑️ Đã xóa \"${movie.title}\" khỏi Yêu thích")
+        val displayTitle = com.phyll.filmhub.ui.i18n.MovieTitleLocalizer.resolvePrimaryOriginalTitle(movie).ifBlank { movie.title }
+        showBanner(if (added) "❤️ Đã lưu \"$displayTitle\" vào Yêu thích" else "🗑️ Đã xóa \"$displayTitle\" khỏi Yêu thích")
         if (CloudSyncClient.isSignedIn()) {
             viewModelScope.launch(Dispatchers.IO) {
                 if (added) {

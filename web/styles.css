@@ -791,6 +791,10 @@ button > svg {
   position: absolute;
   bottom: 8px;
   left: 7px;
+  max-width: calc(100% - 46px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background: rgba(10, 10, 10, 0.84);
   color: #e5e5e5;
   font-size: 9.5px;
@@ -799,7 +803,97 @@ button > svg {
   border-radius: 3px;
 }
 
+/* 1-Click Quick Like / Save Heart Button directly on Movie Poster Cards & Search Suggestions */
+@keyframes quickHeartPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.32); }
+  100% { transform: scale(1); }
+}
+
+.card-quick-like-btn {
+  position: absolute;
+  bottom: 7px;
+  right: 7px;
+  z-index: 7;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: rgba(10, 12, 18, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.16s ease, background 0.16s ease, border-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.card-quick-like-btn:hover {
+  transform: scale(1.14);
+  background: rgba(20, 22, 30, 0.94);
+  border-color: rgba(244, 63, 94, 0.75);
+  color: #fda4af;
+}
+
+.card-quick-like-btn.saved {
+  background: rgba(225, 29, 72, 0.92);
+  border-color: #fda4af;
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(244, 63, 94, 0.52);
+}
+
+.card-quick-like-btn.saved .heart-ico,
+.sd-like-btn.saved .heart-ico,
+.hud-like-btn.saved .heart-ico {
+  fill: currentColor;
+}
+
+.card-quick-like-btn.pop,
+.sd-like-btn.pop {
+  animation: quickHeartPop 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sd-like-btn {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #d4d4d8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sd-like-btn:hover {
+  background: rgba(244, 63, 94, 0.18);
+  border-color: rgba(244, 63, 94, 0.65);
+  color: #fda4af;
+  transform: scale(1.1);
+}
+
+.sd-like-btn.saved {
+  background: rgba(225, 29, 72, 0.9);
+  border-color: #fda4af;
+  color: #ffffff;
+}
+
+.hud-like-btn.saved {
+  background: rgba(225, 29, 72, 0.88) !important;
+  border-color: #fda4af !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 12px rgba(244, 63, 94, 0.48);
+}
+
 .card-hover-play {
+  pointer-events: none;
   position: absolute;
   inset: 0;
   background: rgba(0, 0, 0, 0.36);

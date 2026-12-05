@@ -48,10 +48,13 @@ fun Modifier.tvFocusableClickable(
     onLeftKey: (() -> Unit)? = null,
     onRightKey: (() -> Unit)? = null,
     onFocused: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ): Modifier = composed {
     var isFocused by remember { mutableStateOf(false) }
+    var longPressConsumed by remember { mutableStateOf(false) }
     val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnLongClick by rememberUpdatedState(onLongClick)
     val currentOnLeft by rememberUpdatedState(onLeftKey)
     val currentOnRight by rememberUpdatedState(onRightKey)
     val currentOnFocused by rememberUpdatedState(onFocused)
@@ -81,15 +84,61 @@ fun Modifier.tvFocusableClickable(
         }
         .onFocusChanged { state ->
             isFocused = state.isFocused
+            if (!state.isFocused) {
+                longPressConsumed = false
+            }
             if (state.isFocused) {
                 currentOnFocused?.invoke()
             }
         }
         .onKeyEvent { event ->
-            if (!enabled || event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) {
+            if (!enabled) return@onKeyEvent false
+            val native = event.nativeKeyEvent
+            val keyCode = native.keyCode
+            val isCenterKey = keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+                keyCode == KeyEvent.KEYCODE_SPACE
+
+            // When `onLongClick` is provided (e.g. Quick-Like on MovieCard):
+            // - Short press OK fires `onClick` on ACTION_UP
+            // - Holding OK (repeatCount >= 1) OR pressing MENU / BOOKMARK / RED fires `onLongClick`!
+            val longHandler = currentOnLongClick
+            if (longHandler != null) {
+                if (isCenterKey) {
+                    if (native.action == KeyEvent.ACTION_DOWN) {
+                        if (native.repeatCount == 0) {
+                            longPressConsumed = false
+                        } else if (!longPressConsumed) {
+                            longPressConsumed = true
+                            longHandler()
+                        }
+                        return@onKeyEvent true
+                    }
+                    if (native.action == KeyEvent.ACTION_UP) {
+                        val wasConsumed = longPressConsumed
+                        longPressConsumed = false
+                        if (!wasConsumed) {
+                            currentOnClick()
+                        }
+                        return@onKeyEvent true
+                    }
+                }
+                if (native.action == KeyEvent.ACTION_DOWN && native.repeatCount == 0 && (
+                        keyCode == KeyEvent.KEYCODE_MENU ||
+                            keyCode == KeyEvent.KEYCODE_BOOKMARK ||
+                            keyCode == KeyEvent.KEYCODE_PROG_RED
+                        )
+                ) {
+                    longHandler()
+                    return@onKeyEvent true
+                }
+            }
+
+            if (native.action != KeyEvent.ACTION_DOWN) {
                 return@onKeyEvent false
             }
-            when (event.nativeKeyEvent.keyCode) {
+            when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
@@ -122,6 +171,7 @@ fun Modifier.tvFocusableClickable(
         .pointerInput(enabled) {
             if (!enabled) return@pointerInput
             detectTapGestures(
+                onLongPress = { currentOnLongClick?.invoke() },
                 onTap = { currentOnClick() }
             )
         }

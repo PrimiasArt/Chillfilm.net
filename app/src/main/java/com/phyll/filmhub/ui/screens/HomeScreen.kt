@@ -45,6 +45,8 @@ import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
@@ -142,6 +144,7 @@ fun HomeScreen(
     onExecuteAiVibeSearch: (String) -> Unit = onExecuteSearch,
     onMovieClick: (MovieItem) -> Unit,
     onQuickPlayMovie: (MovieItem) -> Unit,
+    onToggleFavoriteMovie: (MovieItem) -> Unit = {},
     onResumeHistory: (WatchProgress) -> Unit,
     onRemoveContinueWatching: (String) -> Unit = {},
     onRemoveMyListItem: (MovieItem) -> Unit = {},
@@ -164,6 +167,32 @@ fun HomeScreen(
     var showSearchBar by remember { mutableStateOf(searchQuery.isNotBlank() || isTv) }
     var showLanguagePicker by remember { mutableStateOf(false) }
     var showMyListDialog by remember { mutableStateOf(false) }
+
+    val favoriteSlugSet = remember(myList) {
+        val set = HashSet<String>(myList.size * 2)
+        for (m in myList) {
+            set.add(m.id)
+            val slug = com.phyll.filmhub.cloud.CloudSyncClient.normalizeMovieSlug(
+                (m.detailLookupId ?: m.id).substringBefore("|")
+            )
+            if (slug.isNotBlank() && slug != "unknown") set.add(slug)
+        }
+        set
+    }
+    val checkIsFavorite: (MovieItem) -> Boolean = remember(favoriteSlugSet) {
+        { m ->
+            if (favoriteSlugSet.isEmpty()) {
+                false
+            } else if (m.id in favoriteSlugSet) {
+                true
+            } else {
+                val slug = com.phyll.filmhub.cloud.CloudSyncClient.normalizeMovieSlug(
+                    (m.detailLookupId ?: m.id).substringBefore("|")
+                )
+                slug.isNotBlank() && slug != "unknown" && slug in favoriteSlugSet
+            }
+        }
+    }
 
     val heroCandidates = remember(sections) {
         sections.firstOrNull()?.movies?.take(6).orEmpty()
@@ -661,6 +690,8 @@ fun HomeScreen(
                     aiVibeSummary = aiVibeSummary,
                     results = searchResults,
                     horizPad = horizPad,
+                    isMovieFavorite = checkIsFavorite,
+                    onToggleFavorite = onToggleFavoriteMovie,
                     onClearSearch = { onSearchQueryChange("") },
                     onMovieClick = onMovieClick
                 )
@@ -676,6 +707,8 @@ fun HomeScreen(
                                 movie = hero,
                                 isWide = isWide,
                                 horizPad = horizPad,
+                                isFavorite = checkIsFavorite(hero),
+                                onToggleFavorite = { onToggleFavoriteMovie(hero) },
                                 onPlayClick = { onQuickPlayMovie(hero) },
                                 onDetailClick = { onMovieClick(hero) }
                             )
@@ -687,6 +720,8 @@ fun HomeScreen(
                             ContinueWatchingRow(
                                 history = watchHistory,
                                 horizPad = horizPad,
+                                isMovieFavorite = checkIsFavorite,
+                                onToggleFavorite = onToggleFavoriteMovie,
                                 onResume = onResumeHistory,
                                 onRemove = onRemoveContinueWatching
                             )
@@ -719,6 +754,8 @@ fun HomeScreen(
                             section = section,
                             horizPad = horizPad,
                             showTopTenRanks = (idx == 0 && selectedCountry == CountryCategory.ALL),
+                            isMovieFavorite = checkIsFavorite,
+                            onToggleFavorite = onToggleFavoriteMovie,
                             onMovieFocused = { focused -> spotlightMovie = focused },
                             onMovieClick = onMovieClick
                         )
@@ -932,6 +969,8 @@ private fun HeroSpotlightBanner(
     movie: MovieItem,
     isWide: Boolean,
     horizPad: androidx.compose.ui.unit.Dp,
+    isFavorite: Boolean = false,
+    onToggleFavorite: () -> Unit = {},
     onPlayClick: () -> Unit,
     onDetailClick: () -> Unit
 ) {
@@ -1126,6 +1165,39 @@ private fun HeroSpotlightBanner(
                         maxLines = 1
                     )
                 }
+
+                if (movie.contentType != com.phyll.filmhub.model.ContentType.LIVE_CHANNEL) {
+                    Row(
+                        modifier = Modifier
+                            .tvFocusableClickable(
+                                shape = RoundedCornerShape(6.dp),
+                                focusedBorderColor = Color(0xFFFDA4AF),
+                                unfocusedBorderColor = if (isFavorite) Color(0xFFFDA4AF) else Color(0x33FFFFFF),
+                                onClick = onToggleFavorite
+                            )
+                            .background(if (isFavorite) Color(0xFFE11D48) else Color(0xB8323238))
+                            .padding(horizontal = if (isWide) 14.dp else 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = s.favoriteDesc,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        if (isWide) {
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isFavorite) "Đã thích" else "Yêu thích",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1135,6 +1207,8 @@ private fun HeroSpotlightBanner(
 private fun ContinueWatchingRow(
     history: List<WatchProgress>,
     horizPad: androidx.compose.ui.unit.Dp,
+    isMovieFavorite: (MovieItem) -> Boolean = { false },
+    onToggleFavorite: (MovieItem) -> Unit = {},
     onResume: (WatchProgress) -> Unit,
     onRemove: (String) -> Unit = {}
 ) {
@@ -1179,6 +1253,8 @@ private fun ContinueWatchingRow(
                     MovieCard(
                         movie = pseudoMovie,
                         progressFraction = item.progressFraction,
+                        isFavorite = isMovieFavorite(pseudoMovie),
+                        onToggleFavorite = { onToggleFavorite(pseudoMovie) },
                         onClick = { onResume(item) }
                     )
                     Box(
@@ -1213,6 +1289,8 @@ private fun CatalogSectionRow(
     section: CatalogSection,
     horizPad: androidx.compose.ui.unit.Dp,
     showTopTenRanks: Boolean = false,
+    isMovieFavorite: (MovieItem) -> Boolean = { false },
+    onToggleFavorite: (MovieItem) -> Unit = {},
     onMovieFocused: (MovieItem) -> Unit,
     onMovieClick: (MovieItem) -> Unit
 ) {
@@ -1269,6 +1347,8 @@ private fun CatalogSectionRow(
                 MovieCard(
                     movie = movie,
                     rankNumber = if (showTopTenRanks && idx < 10) idx + 1 else null,
+                    isFavorite = isMovieFavorite(movie),
+                    onToggleFavorite = { onToggleFavorite(movie) },
                     onFocused = { onMovieFocused(movie) },
                     onClick = { onMovieClick(movie) }
                 )
@@ -1284,6 +1364,8 @@ private fun SearchResultsBody(
     aiVibeSummary: String = "",
     results: List<MovieItem>,
     horizPad: androidx.compose.ui.unit.Dp,
+    isMovieFavorite: (MovieItem) -> Boolean = { false },
+    onToggleFavorite: (MovieItem) -> Unit = {},
     onClearSearch: () -> Unit,
     onMovieClick: (MovieItem) -> Unit
 ) {
@@ -1358,7 +1440,12 @@ private fun SearchResultsBody(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(results, key = { it.id }) { movie ->
-                    MovieCard(movie = movie, onClick = { onMovieClick(movie) })
+                    MovieCard(
+                        movie = movie,
+                        isFavorite = isMovieFavorite(movie),
+                        onToggleFavorite = { onToggleFavorite(movie) },
+                        onClick = { onMovieClick(movie) }
+                    )
                 }
             }
         }
@@ -1448,7 +1535,7 @@ private fun MyListModalDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Danh sách yêu thích đang trống.\nBấm biểu tượng ❤️ ở trang chi tiết phim để lưu vào đây.",
+                        text = "Danh sách yêu thích đang trống.\nChạm ❤️ ngay ở góc thẻ phim (hoặc nhấn giữ phím OK trên remote TV) để lưu nhanh không cần mở chi tiết.",
                         color = TextSecondary,
                         fontSize = 12.5.sp
                     )

@@ -925,6 +925,7 @@ function updatePlayerTitleBar(movie, episode) {
   const label = sub ? `${orig} (${sub}) • ${episode.name}` : `${orig} • ${episode.name}`;
   if ($('hudMovieTitle')) $('hudMovieTitle').textContent = label;
   if ($('miniTitle')) $('miniTitle').textContent = `${orig} • ${episode.name}`;
+  syncMyListActionButtons();
 }
 
 function getDisplayDesc(movie) {
@@ -1026,21 +1027,56 @@ function isInMyList(movie) {
   return loadMyList().some((it) => isMyListEntryMatch(it, movie));
 }
 
+const QUICK_HEART_SVG = '<svg class="ui-ico heart-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
+
 function syncMyListActionButtons() {
+  const myListArr = loadMyList();
+  const savedSlugSet = new Set(
+    myListArr
+      .map((it) => normalizeMovieSlug(it?.slug || ''))
+      .filter((s) => s && s !== 'unknown')
+  );
+
   const heroBtn = $('heroMyListBtn');
   if (heroBtn) {
     const curHero = state.heroMovies?.[state.heroIndex] || state.movies?.[0];
     if (curHero) {
-      const saved = isInMyList(curHero);
+      const saved = savedSlugSet.has(normalizeMovieSlug(curHero.slug));
       heroBtn.classList.toggle('saved', saved);
       heroBtn.textContent = saved ? tr('inMyListBtn') : tr('addMyListBtn');
     }
   }
   const detBtn = $('detailMyListBtn');
   if (detBtn && state.currentMovie) {
-    const saved = isInMyList(state.currentMovie);
+    const saved = savedSlugSet.has(normalizeMovieSlug(state.currentMovie.slug));
     detBtn.classList.toggle('saved', saved);
     detBtn.textContent = saved ? tr('inMyListBtn') : tr('addMyListBtn');
+  }
+  const hudLikeBtn = $('hudLikeBtn');
+  if (hudLikeBtn) {
+    const curMov = state.currentMovie;
+    const canSave = Boolean(curMov?.slug && curMov.slug !== 'direct' && curMov.slug !== 'local');
+    hudLikeBtn.style.display = canSave ? '' : 'none';
+    if (canSave) {
+      const saved = savedSlugSet.has(normalizeMovieSlug(curMov.slug));
+      hudLikeBtn.classList.toggle('saved', saved);
+      hudLikeBtn.setAttribute('aria-pressed', saved ? 'true' : 'false');
+      hudLikeBtn.title = saved ? tr('inMyListBtn') : tr('addMyListBtn');
+    }
+  }
+
+  // Live-sync EVERY Quick-Like heart button across Home rows, Browse grids, Continue Watching & Search Dropdown!
+  if (typeof document !== 'undefined') {
+    const addLabel = tr('addMyListBtn');
+    const inLabel = tr('inMyListBtn');
+    document.querySelectorAll('[data-like-slug]').forEach((btn) => {
+      const slug = btn.getAttribute('data-like-slug') || '';
+      if (!slug || slug === 'unknown') return;
+      const saved = savedSlugSet.has(slug);
+      btn.classList.toggle('saved', saved);
+      btn.setAttribute('aria-pressed', saved ? 'true' : 'false');
+      btn.title = saved ? inLabel : addLabel;
+    });
   }
 }
 
@@ -1307,7 +1343,7 @@ function renderMyListSection() {
 
   grid.innerHTML = '';
   if (!list.length) {
-    grid.innerHTML = '<div class="mylist-empty-state">❤️ Danh sách yêu thích đang trống.<br><span style="opacity:.75;font-size:12px;">Bấm nút <strong>+ My List</strong> trong bất kỳ bộ phim nào để lưu lại xem sau (tự đồng bộ Web ↔ Android).</span></div>';
+    grid.innerHTML = '<div class="mylist-empty-state">❤️ Danh sách yêu thích đang trống.<br><span style="opacity:.75;font-size:12px;">Bấm ngay nút <strong>❤️</strong> ở góc thẻ phim (hoặc <strong>+ My List</strong>) để thích nhanh mà không cần mở trang chi tiết!</span></div>';
     return;
   }
   if (!filtered.length) {
@@ -1316,7 +1352,7 @@ function renderMyListSection() {
   }
 
   filtered.slice(0, 120).forEach((item) => {
-    const card = createMovieCardElement(item);
+    const card = createMovieCardElement(item, { showQuickLike: false });
     const rmBtn = document.createElement('button');
     rmBtn.type = 'button';
     rmBtn.className = 'card-remove-history-btn';
@@ -2489,7 +2525,7 @@ function renderMovieGrid(list, title) {
   });
 }
 
-function createMovieCardElement(movie) {
+function createMovieCardElement(movie, { showQuickLike = true } = {}) {
   const el = document.createElement('div');
   const origName = getOriginalTitle(movie);
   const subInfo = getTranslatedUiTitleInfo(movie);
@@ -2500,8 +2536,12 @@ function createMovieCardElement(movie) {
   ].filter(Boolean);
   const metaLine = metaBits.length ? metaBits.join(' • ') : 'HD • AI Sub';
   const posterSrc = movie.poster || './assets/icon-192.png?v=2';
+  const normSlug = movie?.slug ? normalizeMovieSlug(movie.slug) : '';
+  const canQuickLike = Boolean(showQuickLike && normSlug && normSlug !== 'unknown' && normSlug !== 'direct' && normSlug !== 'local');
+  const isSaved = canQuickLike && isInMyList(movie);
+  const likeTitle = isSaved ? tr('inMyListBtn') : tr('addMyListBtn');
 
-  const hasCloudSub = Boolean(movie.hasCloudSub || (movie.slug && state.cloudSubSlugs.has(normalizeMovieSlug(movie.slug))));
+  const hasCloudSub = Boolean(movie.hasCloudSub || (normSlug && state.cloudSubSlugs.has(normSlug)));
   el.className = 'movie-card';
   el.innerHTML = `
     <div class="poster-wrap">
@@ -2510,6 +2550,7 @@ function createMovieCardElement(movie) {
       <span class="card-badge">AI</span>
       <span class="card-quality">${escapeHtml((movie.episode_current || movie.quality || 'HD').slice(0, 12))}</span>
       ${hasCloudSub ? '<span class="card-cloud-sub-badge" title="Đã dịch sẵn trên NKI Cloud — mở xem có Sub ngay">☁️ SUB AI</span>' : ''}
+      ${canQuickLike ? `<button type="button" class="card-quick-like-btn${isSaved ? ' saved' : ''}" data-like-slug="${escapeHtml(normSlug)}" aria-pressed="${isSaved ? 'true' : 'false'}" aria-label="${escapeHtml(likeTitle)}" title="${escapeHtml(likeTitle)}">${QUICK_HEART_SVG}</button>` : ''}
       <div class="card-hover-play"><span>${SVG_ICONS.playCard}</span></div>
       ${movie.progress ? `<div class="card-progress"><div class="card-progress-fill" style="width:${Math.round(movie.progress * 100)}%"></div></div>` : ''}
     </div>
@@ -2519,6 +2560,17 @@ function createMovieCardElement(movie) {
       <div class="card-meta">${escapeHtml(metaLine)}</div>
     </div>
   `;
+  const likeBtn = el.querySelector('.card-quick-like-btn');
+  if (likeBtn) {
+    likeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const nowSaved = toggleMyList(movie);
+      likeBtn.classList.remove('pop');
+      void likeBtn.offsetWidth;
+      if (nowSaved) likeBtn.classList.add('pop');
+    });
+  }
   // Speculative Hover / Touch Prefetch: pre-warms detail into RAM so clicking opens in 0ms!
   let hoverPrefetchTimer = null;
   el.addEventListener('mouseenter', () => {
@@ -9419,10 +9471,13 @@ function setupInstantSearchDropdown(inputId, dropdownId) {
     ` + items.slice(0, 6).map((m, idx) => {
       const origTitle = getOriginalTitle(m);
       const subInfo = getTranslatedUiTitleInfo(m);
-      const hasSub = Boolean(m.hasCloudSub || (m.slug && state.cloudSubSlugs.has(normalizeMovieSlug(m.slug))));
+      const normSlug = m.slug ? normalizeMovieSlug(m.slug) : '';
+      const hasSub = Boolean(m.hasCloudSub || (normSlug && state.cloudSubSlugs.has(normSlug)));
+      const saved = Boolean(normSlug && isInMyList(m));
+      const likeTitle = saved ? tr('inMyListBtn') : tr('addMyListBtn');
       const poster = m.poster || './assets/icon-192.png?v=2';
       return `
-        <button class="sd-movie-item" type="button" data-sd-idx="${idx}">
+        <div class="sd-movie-item" role="button" tabindex="0" data-sd-idx="${idx}">
           <img src="${escapeHtml(poster)}" alt="" onerror="this.src='./assets/icon-192.png?v=2'" />
           <div style="min-width:0;flex:1;">
             <div class="sd-movie-title">${escapeHtml(origTitle)}</div>
@@ -9433,7 +9488,8 @@ function setupInstantSearchDropdown(inputId, dropdownId) {
               ${hasSub ? '<span class="sd-sub-pill">☁️ SUB AI</span>' : ''}
             </div>
           </div>
-        </button>
+          ${normSlug ? `<button type="button" class="sd-like-btn${saved ? ' saved' : ''}" data-sd-like="${idx}" data-like-slug="${escapeHtml(normSlug)}" aria-pressed="${saved ? 'true' : 'false'}" title="${escapeHtml(likeTitle)}">${QUICK_HEART_SVG}</button>` : ''}
+        </div>
       `;
     }).join('');
     dd.classList.add('open');
@@ -9443,15 +9499,38 @@ function setupInstantSearchDropdown(inputId, dropdownId) {
       $('mobileSearchBar')?.classList.remove('open');
       executeSearch(query);
     });
-    dd.querySelectorAll('[data-sd-idx]').forEach((btn) => {
-      btn.onclick = (e) => {
+    dd.querySelectorAll('[data-sd-like]').forEach((likeBtn) => {
+      likeBtn.onclick = (e) => {
         e.stopPropagation();
-        const picked = items[Number(btn.dataset.sdIdx)];
+        e.preventDefault();
+        const picked = items[Number(likeBtn.dataset.sdLike)];
+        if (picked) {
+          const nowSaved = toggleMyList(picked);
+          likeBtn.classList.remove('pop');
+          void likeBtn.offsetWidth;
+          if (nowSaved) likeBtn.classList.add('pop');
+        }
+      };
+    });
+    dd.querySelectorAll('[data-sd-idx]').forEach((rowEl) => {
+      const openPicked = () => {
+        const picked = items[Number(rowEl.dataset.sdIdx)];
         if (picked) {
           closeAllSearchDropdowns();
           $('mobileSearchBar')?.classList.remove('open');
           saveSearchHistory(query);
           openMovieDetail(picked, false);
+        }
+      };
+      rowEl.onclick = (e) => {
+        if (e.target.closest?.('[data-sd-like]')) return;
+        e.stopPropagation();
+        openPicked();
+      };
+      rowEl.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openPicked();
         }
       };
     });
@@ -9651,6 +9730,12 @@ function init() {
 
   $('openCloudBtn')?.addEventListener('click', openSettingsModal);
   $('openMyListBtn')?.addEventListener('click', () => openMyListModal());
+  $('hudLikeBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.currentMovie && state.currentMovie.slug && state.currentMovie.slug !== 'direct' && state.currentMovie.slug !== 'local') {
+      toggleMyList(state.currentMovie);
+    }
+  });
   $('clearAllMyListBtn')?.addEventListener('click', () => {
     if (confirm('Xóa toàn bộ phim trong Danh sách yêu thích?')) {
       clearAllMyList();

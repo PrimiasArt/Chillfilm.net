@@ -178,6 +178,7 @@ class MainActivity : ComponentActivity() {
                                 onExecuteAiVibeSearch = viewModel::executeAiVibeSearch,
                                 onMovieClick = viewModel::openMovieDetail,
                                 onQuickPlayMovie = viewModel::quickPlayMovie,
+                                onToggleFavoriteMovie = viewModel::toggleMyList,
                                 onResumeHistory = viewModel::resumeFromWatchHistory,
                                 onRemoveContinueWatching = viewModel::removeContinueWatchingItem,
                                 onRemoveMyListItem = viewModel::removeMyListItem,

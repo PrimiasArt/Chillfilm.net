@@ -2,6 +2,7 @@ package com.phyll.filmhub.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,8 +14,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -24,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +62,8 @@ fun MovieCard(
     movie: MovieItem,
     progressFraction: Float = 0f,
     rankNumber: Int? = null,
+    isFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
     onFocused: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
@@ -101,6 +108,7 @@ fun MovieCard(
                     borderWidth = if (isTv) 2.dp else 1.dp,
                     focusedScale = 1.06f,
                     onFocused = onFocused,
+                    onLongClick = onToggleFavorite,
                     onClick = onClick
                 )
                 .background(CinemaSurface)
@@ -238,12 +246,15 @@ fun MovieCard(
                     }
                 }
 
-                // #4 Cloud Sub Ready / #10 New Episode indicator pill (Bottom-Right)
+                // #4 Cloud Sub Ready / #10 New Episode indicator pill (shifted cleanly above ❤️ button when Quick-Like is active)
+                val badgeAlign = if (onToggleFavorite != null) Alignment.TopEnd else Alignment.BottomEnd
+                val badgePadTop = if (onToggleFavorite != null) 25.dp else 0.dp
+                val badgePadBottom = if (onToggleFavorite != null) 0.dp else (if (progressFraction > 0.01f) 8.dp else 6.dp)
                 if (movie.hasNewEpisode) {
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(horizontal = 6.dp, vertical = if (progressFraction > 0.01f) 8.dp else 6.dp)
+                            .align(badgeAlign)
+                            .padding(start = 6.dp, end = 6.dp, top = badgePadTop, bottom = badgePadBottom)
                             .clip(RoundedCornerShape(3.dp))
                             .background(LiveRed)
                             .padding(horizontal = 5.dp, vertical = 1.dp)
@@ -259,8 +270,8 @@ fun MovieCard(
                 } else if (movie.hasCloudSub) {
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(horizontal = 6.dp, vertical = if (progressFraction > 0.01f) 8.dp else 6.dp)
+                            .align(badgeAlign)
+                            .padding(start = 6.dp, end = 6.dp, top = badgePadTop, bottom = badgePadBottom)
                             .clip(RoundedCornerShape(3.dp))
                             .background(EmeraldPrimary)
                             .padding(horizontal = 5.dp, vertical = 1.dp)
@@ -271,6 +282,36 @@ fun MovieCard(
                             fontSize = 7.5.sp,
                             fontWeight = FontWeight.Black,
                             maxLines = 1
+                        )
+                    }
+                }
+
+                // 1-Tap Quick-Like / Save Heart Button directly on Poster Card (Touch tap OR TV Remote Long-Press OK)
+                if (onToggleFavorite != null && movie.contentType != ContentType.LIVE_CHANNEL) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 6.dp, bottom = if (progressFraction > 0.01f) 8.dp else 6.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(if (isFavorite) Color(0xFFE11D48) else Color(0xC80A0C12))
+                            .border(
+                                width = 1.dp,
+                                color = if (isFavorite) Color(0xFFFDA4AF) else Color(0x42FFFFFF),
+                                shape = CircleShape
+                            )
+                            .pointerInput(movie.id, isFavorite) {
+                                detectTapGestures(
+                                    onTap = { onToggleFavorite() }
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = if (isFavorite) "Đã lưu Yêu thích" else "Thích nhanh",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.5.dp)
                         )
                     }
                 }
