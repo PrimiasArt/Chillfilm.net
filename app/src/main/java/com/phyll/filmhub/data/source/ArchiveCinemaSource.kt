@@ -65,7 +65,9 @@ class ArchiveCinemaSource(
                 "mediatype:movies AND collection:(feature_films OR moviesandfilms) AND (subject:Japan OR subject:Japanese OR subject:Anime) $safetyFilter"
             CountryCategory.GLOBAL ->
                 "collection:(sci_fi_thriller_films OR comedy_films) AND mediatype:movies $safetyFilter"
-            CountryCategory.LIVE_TV, CountryCategory.YOUTUBE -> null
+            CountryCategory.SHORT ->
+                "mediatype:movies AND (subject:\"short film\" OR subject:\"short films\" OR collection:short_films) $safetyFilter"
+            CountryCategory.LIVE_TV, CountryCategory.YOUTUBE, CountryCategory.HHPANDA -> null
         }
     }
 

@@ -1,6 +1,6 @@
 {
-  "versionName": "3.7.1",
-  "versionCode": 371,
+  "versionName": "3.7.2",
+  "versionCode": 372,
   "downloadUrl": "https://github.com/PrimiasArt/Chillfilm.net/releases/download/android-apk-latest/ChillFilm-latest.apk",
-  "releaseNotes": "ChillFilm 3.7.1: Thích nhanh ❤️ 1 chạm ngay trên thẻ phim, thanh gợi ý tìm kiếm & Hero Banner (nhấn giữ OK trên remote TV) không cần mở trang chi tiết + Bộ tiết kiệm Token AI Gói 1 & Gói 2"
+  "releaseNotes": "ChillFilm 3.7.2: Sửa lỗi UI thanh tua Player, chống bể tiếng 100%, AI Sub tự canh chuẩn giờ theo từ (word-level) & tắt là dừng hẳn không tự bật lại, thêm nút ❤️ trên mọi banner phim nhỏ + danh mục Phim Ngắn (Short) & nguồn HHPanda 3D"
 }

@@ -375,7 +375,7 @@ export async function POST(request) {
       const sourceType = String(body.sourceType || 'PHIMAPI_JSON').trim().toUpperCase();
       const baseUrl = String(body.baseUrl || '').trim();
       const countryHint = String(body.countryHint || 'global').trim().slice(0, 32);
-      const allowedTypes = new Set(['PHIMAPI_JSON', 'MACCMS_JSON', 'NGUONC_JSON', 'WIKIMEDIA_CINEMA', 'M3U_PLAYLIST', 'CUSTOM_JSON']);
+      const allowedTypes = new Set(['PHIMAPI_JSON', 'MACCMS_JSON', 'NGUONC_JSON', 'HHPANDA_HTML', 'PEERTUBE_JSON', 'WIKIMEDIA_CINEMA', 'M3U_PLAYLIST', 'CUSTOM_JSON']);
       if (!name || !baseUrl) {
         return jsonResponse({ error: 'Source name and URL are required' }, 400);
       }

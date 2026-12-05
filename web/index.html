@@ -18,7 +18,7 @@
   <link rel="preconnect" href="https://phimapi.com" />
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Sarabun:wght@500;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=27" />
+  <link rel="stylesheet" href="./styles.css?v=31" />
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" defer></script>
 </head>
 <body>
@@ -133,6 +133,7 @@
         <div class="adv-filter-panel" id="advFilterPanel" style="display:none;">
           <select class="adv-filter-select" id="advGenreSelect" aria-label="Filter by genre">
             <option value="">All Genres</option>
+            <option value="short">📱 Short / Phim Ngắn</option>
             <option value="action">Action</option>
             <option value="romance">Romance</option>
             <option value="sci-fi">Sci-Fi</option>
@@ -484,7 +485,7 @@
                 <button class="hud-icon-btn" id="hudMuteBtn" title="Mute / Unmute (M)" aria-label="Toggle mute">
                   <svg class="ui-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
                 </button>
-                <input type="range" id="hudVolSlider" class="cinema-range vol-slider" min="0" max="200" value="100" title="Volume & 200% Boost (↑/↓)" aria-label="Volume" />
+                <input type="range" id="hudVolSlider" class="cinema-range vol-slider" min="0" max="100" value="100" title="Âm lượng chuẩn 0–100% (Tăng âm 200% trong nút ⋮)" aria-label="Volume" />
                 <span class="hud-vol-pct" id="hudVolPct">100%</span>
               </div>
               <div class="hud-time-text">
@@ -498,6 +499,7 @@
                 <button class="hud-sync-step" id="hudQuickSyncMinusBtn" type="button" title="Sub sớm hơn 0.5s">-0.5s</button>
                 <span class="hud-sync-val" id="hudQuickSyncVal">0s</span>
                 <button class="hud-sync-step" id="hudQuickSyncPlusBtn" type="button" title="Sub trễ hơn 0.5s">+0.5s</button>
+                <button class="hud-sync-step" id="hudAutoSyncBtn" type="button" title="AI tự canh chuẩn khớp lời thoại phim">🎯</button>
               </div>
               <button class="hud-mini-pill hud-instant-sub-btn" id="hudInstant30sBtn" type="button" title="Dịch nhanh ngay 30 giây tại vị trí đang xem (ưu tiên tức thì)">🎙 +30s</button>
               <button class="hud-mini-pill" id="hudSpeedBoostBtn" title="Playback Speed & Audio">1x</button>
@@ -618,6 +620,7 @@
             <button class="btn-glass" style="flex:1;padding:6px;" id="syncResetBtn">Reset 0s</button>
             <button class="btn-glass" style="flex:1;padding:6px;" id="syncPlusFineBtn">+0.25s</button>
             <button class="btn-glass" style="flex:1;padding:6px;" id="syncPlusBtn">+0.5s</button>
+            <button class="btn-grad" style="flex:1.25;padding:6px;font-size:11.5px;" id="modalAutoSyncBtn" type="button" title="Tự phân tích sóng âm thanh phim để canh khớp giờ phụ đề .SRT">🎯 Tự canh chuẩn</button>
           </div>
           <div style="font-size:10.5px;color:#9ca3af;">💾 Tự lưu riêng cho từng phim • Phím tắt nhanh trên PC: <strong>G</strong> (-0.25s) / <strong>H</strong> (+0.25s)</div>
         </div>
@@ -915,6 +918,8 @@
                         <option value="MACCMS_JSON">MacCMS v10 JSON</option>
                         <option value="PHIMAPI_JSON">PhimAPI / OPhim JSON</option>
                         <option value="NGUONC_JSON">NguonC JSON API</option>
+                        <option value="HHPANDA_HTML">🐼 HHPanda 3D / Halim HTML</option>
+                        <option value="PEERTUBE_JSON">🎞 PeerTube Open Cinema</option>
                         <option value="WIKIMEDIA_CINEMA">Wikimedia Public Cinema</option>
                         <option value="M3U_PLAYLIST">M3U / M3U8 Cinema</option>
                         <option value="CUSTOM_JSON">Custom JSON Catalog</option>
@@ -1315,6 +1320,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script type="module" src="./app.js?v=29"></script>
+  <script type="module" src="./app.js?v=31"></script>
 </body>
 </html>

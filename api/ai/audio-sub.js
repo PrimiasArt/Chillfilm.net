@@ -69,7 +69,8 @@ export async function POST(request) {
     const preferredModel = String(body.model || aiCfg.defaultModel || 'gemini-flash-lite-latest').trim();
     const targetLang = String(body.targetLang || 'vi').trim();
     const chunkStartOffsetMs = Number(body.chunkStartOffsetMs || 0);
-    const chunkDurationMs = Number(body.chunkDurationMs || 68000);
+    const chunkDurationMs = Number(body.chunkDurationMs || 36000);
+    const segmentTimeline = Array.isArray(body.segmentTimeline) ? body.segmentTimeline.slice(0, 64) : null;
     const mimeType = String(body.mimeType || 'audio/aac');
 
     // ==================== GÓI 2: GROQ WHISPER LARGE-V3-TURBO + HYBRID ECONOMY POLISH ====================
@@ -81,6 +82,7 @@ export async function POST(request) {
           mimeType,
           chunkStartOffsetMs,
           chunkDurationMs,
+          segmentTimeline,
           groqApiKey: effectiveGroqKey,
           isHallucinationFn: isAudioHallucinationLine,
         });
@@ -131,6 +133,7 @@ export async function POST(request) {
       mimeType,
       chunkStartOffsetMs,
       chunkDurationMs,
+      segmentTimeline,
       targetLang,
       apiKey: aiCfg.apiKey,
       preferredModel,

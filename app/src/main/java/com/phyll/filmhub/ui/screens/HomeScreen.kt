@@ -1486,7 +1486,7 @@ private fun MyListModalDialog(
                         fontWeight = FontWeight.Black
                     )
                     Text(
-                        text = "Đồng bộ 2 chiều Web ↔ Android/TV • Bấm ✕ để xóa ngay",
+                        text = "Đồng bộ 2 chiều Web ↔ Android/TV • Bấm ❤️ để bỏ khỏi danh sách",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -1615,18 +1615,18 @@ private fun MyListModalDialog(
                                 modifier = Modifier
                                     .size(34.dp)
                                     .tvFocusableClickable(
-                                        shape = RoundedCornerShape(9.dp),
-                                        focusedBorderColor = Color(0xFFEF4444),
-                                        unfocusedBorderColor = Color(0x44EF4444),
+                                        shape = CircleShape,
+                                        focusedBorderColor = Color(0xFFFDA4AF),
+                                        unfocusedBorderColor = Color(0xFFFDA4AF),
                                         onClick = { onRemoveMovie(movie) }
                                     )
-                                    .background(Color(0x22EF4444)),
+                                    .background(Color(0xFFE11D48)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Xóa khỏi Yêu thích",
-                                    tint = Color(0xFFFCA5A5),
+                                    imageVector = Icons.Default.Favorite,
+                                    contentDescription = "Bỏ tim / Xóa khỏi Yêu thích",
+                                    tint = Color.White,
                                     modifier = Modifier.size(17.dp)
                                 )
                             }

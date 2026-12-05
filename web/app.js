@@ -20,9 +20,10 @@ import {
   buildHlsAudioWindows,
   findMissingAudioGapWindows,
   extractHlsWindowAdtsBase64,
+  detectSrtSyncOffsetFromAdts,
   downloadSrtFile,
-} from './subtitles.js?v=27';
-import { UI_LANGUAGES, resolveUiLang, t } from './i18n.js?v=27';
+} from './subtitles.js?v=31';
+import { UI_LANGUAGES, resolveUiLang, t } from './i18n.js?v=31';
 import {
   normalizeMovieSlug,
   normalizeEpisodeKey,
@@ -66,7 +67,7 @@ import {
   fetchMovieGlossary,
   saveMovieGlossary,
   fetchAiVibeSearch,
-} from './sync.js?v=25';
+} from './sync.js?v=31';
 
 const PHIM_API = 'https://phimapi.com';
 const PHIM_CDN = 'https://phimimg.com';
@@ -95,6 +96,8 @@ const SVG_ICONS = {
 
 const CATEGORIES = [
   { id: 'hot', label: 'Trending', url: `${PHIM_API}/danh-sach/phim-moi-cap-nhat-v3?page=1` },
+  { id: 'short', label: '📱 Short Drama', browse: { category: 'short' }, url: `${PHIM_API}/v1/api/the-loai/phim-ngan?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
+  { id: 'hhpanda', label: '🐼 HHPanda 3D', browse: { category: 'hhpanda' } },
   { id: 'crawled', label: '🤖 Auto-Crawled', browse: { category: 'crawled' } },
   { id: 'nguonc', label: '🌐 NguonC Cinema', browse: { category: 'nguonc' } },
   { id: 'phim-le', label: 'Movies', browse: { category: 'phim-le' }, url: `${PHIM_API}/v1/api/danh-sach/phim-le?page=1&sort_field=modified.time&sort_type=desc&limit=24` },
@@ -137,6 +140,7 @@ const DEFAULT_PREFS = {
   groqApiKey: '',
   geminiModel: 'gemini-flash-lite-latest',
   tvIp: '',
+  prefsUpdatedAt: 0,
 };
 
 const state = {
@@ -440,7 +444,7 @@ function renderDetailOptimisticShell(movieObj) {
 }
 
 const MOVIE_INTRO_STORAGE_KEY = 'chillfilm_nki_movie_intro_v1';
-const MOVIE_SYNC_STORAGE_KEY = 'chillfilm_nki_movie_sync_v1';
+const MOVIE_SYNC_STORAGE_KEY = 'chillfilm_nki_movie_sync_v2';
 const WATCHED_EPS_STORAGE_KEY = 'chillfilm_nki_watched_eps_v1';
 const SEARCH_HISTORY_STORAGE_KEY = 'chillfilm_nki_search_history_v1';
 
@@ -453,40 +457,55 @@ function loadMovieSyncMap() {
   }
 }
 
-function getServerSyncStorageKey(movieSlug, episode = null) {
+function isCurrentSubAudioMode() {
+  return Boolean(state.audioSubActive || state.subJob?.audioMode);
+}
+
+function getServerSyncStorageKey(movieSlug, episode = null, isAudioMode = isCurrentSubAudioMode()) {
   const mKey = normalizeMovieSlug(movieSlug);
   const ep = episode || state.currentEpisode;
   const srv = String(ep?.serverName || ep?.server || state.currentMovie?.source || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 32);
-  return srv ? `${mKey}|srv:${srv}` : mKey;
+  const modeTag = isAudioMode ? 'audio' : 'srt';
+  return srv ? `${mKey}|srv:${srv}|mode:${modeTag}` : `${mKey}|mode:${modeTag}`;
 }
 
-function getMovieSyncOffsetMs(movieSlug, episode = null) {
-  if (!movieSlug) return state.prefs.syncOffsetMs || 0;
-  const srvKey = getServerSyncStorageKey(movieSlug, episode);
+function hasExplicitMovieSyncOffset(movieSlug, episode = null, isAudioMode = isCurrentSubAudioMode()) {
+  if (!movieSlug) return false;
+  const srvKey = getServerSyncStorageKey(movieSlug, episode, isAudioMode);
+  return typeof state.movieSyncMap?.[srvKey] === 'number' && Number.isFinite(state.movieSyncMap[srvKey]);
+}
+
+function getMovieSyncOffsetMs(movieSlug, episode = null, isAudioMode = isCurrentSubAudioMode()) {
+  if (!movieSlug) return 0;
+  const srvKey = getServerSyncStorageKey(movieSlug, episode, isAudioMode);
   const vSrv = state.movieSyncMap?.[srvKey];
   if (typeof vSrv === 'number' && Number.isFinite(vSrv)) return vSrv;
-  const k = normalizeMovieSlug(movieSlug);
-  const v = state.movieSyncMap?.[k];
-  return typeof v === 'number' && Number.isFinite(v) ? v : (state.prefs.syncOffsetMs || 0);
+  // NEVER fall back to global state.prefs.syncOffsetMs or cross-mode offsets so one movie's manual .SRT shift never poisons other movies or AI Audio Sub!
+  return 0;
 }
 
-function setMovieSyncOffsetMs(movieSlug, offsetMs, episode = null) {
-  const clamped = Math.max(-15000, Math.min(15000, Math.round(Number(offsetMs) || 0)));
-  state.prefs.syncOffsetMs = clamped;
-  if (movieSlug) {
-    const k = normalizeMovieSlug(movieSlug);
-    const srvKey = getServerSyncStorageKey(movieSlug, episode);
-    state.movieSyncMap[k] = clamped;
-    state.movieSyncMap[srvKey] = clamped;
-    try {
-      localStorage.setItem(MOVIE_SYNC_STORAGE_KEY, JSON.stringify(state.movieSyncMap));
-    } catch { /* ignore */ }
-  }
-  savePrefs();
+function syncQuickOffsetLabels(offsetMs) {
+  const clamped = Math.round(Number(offsetMs) || 0);
   const fmt = `${clamped > 0 ? '+' : ''}${(clamped / 1000).toFixed(2).replace(/\.00$/, '.0').replace(/0$/, '')}s`;
   if ($('syncValLabel')) $('syncValLabel').textContent = fmt;
   if ($('hudQuickSyncVal')) $('hudQuickSyncVal').textContent = clamped === 0 ? '0s' : fmt;
   if ($('syncRangeSlider')) $('syncRangeSlider').value = String(Math.max(-10000, Math.min(10000, clamped)));
+}
+
+function setMovieSyncOffsetMs(movieSlug, offsetMs, episode = null, { isAudioMode = isCurrentSubAudioMode(), markManual = true } = {}) {
+  const clamped = Math.max(-75000, Math.min(75000, Math.round(Number(offsetMs) || 0)));
+  state.prefs.syncOffsetMs = clamped;
+  if (movieSlug) {
+    const srvKey = getServerSyncStorageKey(movieSlug, episode, isAudioMode);
+    state.movieSyncMap[srvKey] = clamped;
+    if (markManual) {
+      state.movieSyncMap[`${srvKey}|manual`] = 1;
+    }
+    try {
+      localStorage.setItem(MOVIE_SYNC_STORAGE_KEY, JSON.stringify(state.movieSyncMap));
+    } catch { /* ignore */ }
+  }
+  syncQuickOffsetLabels(clamped);
   const video = $('videoEl');
   if (video) renderActiveSubtitle((video.currentTime || 0) * 1000);
 }
@@ -1352,19 +1371,7 @@ function renderMyListSection() {
   }
 
   filtered.slice(0, 120).forEach((item) => {
-    const card = createMovieCardElement(item, { showQuickLike: false });
-    const rmBtn = document.createElement('button');
-    rmBtn.type = 'button';
-    rmBtn.className = 'card-remove-history-btn';
-    rmBtn.title = 'Xóa khỏi Danh sách yêu thích';
-    rmBtn.setAttribute('aria-label', 'Xóa khỏi Danh sách yêu thích');
-    rmBtn.textContent = '✕';
-    rmBtn.onclick = (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      removeFromMyList(item);
-    };
-    card.querySelector('.poster-wrap')?.appendChild(rmBtn);
+    const card = createMovieCardElement(item, { showQuickLike: true });
     card.onclick = () => {
       $('myListModal')?.classList.remove('open');
       openMovieDetail(item, false);
@@ -1407,7 +1414,15 @@ function renderSourcePicker(sources) {
   sel.innerHTML = `<option value="">${escapeHtml(tr('allSourcesOpt', { n: list.length }))}</option>` +
     list
       .map((s) => {
-        const icon = s.sourceType === 'M3U_PLAYLIST' ? '📺' : s.sourceType === 'WIKIMEDIA_CINEMA' ? '🎬' : '🌐';
+        const icon = s.sourceType === 'M3U_PLAYLIST'
+          ? '📺'
+          : s.sourceType === 'WIKIMEDIA_CINEMA'
+            ? '🎬'
+            : s.sourceType === 'HHPANDA_HTML'
+              ? '🐼'
+              : s.sourceType === 'PEERTUBE_JSON'
+                ? '🎞'
+                : '🌐';
         return `<option value="${escapeHtml(s.id)}" ${s.id === curVal ? 'selected' : ''}>${icon} ${escapeHtml(s.name)}</option>`;
       })
       .join('');
@@ -1582,17 +1597,21 @@ function loadPrefs() {
       return { ...DEFAULT_PREFS };
     }
     const saved = JSON.parse(raw);
-    return { ...DEFAULT_PREFS, ...saved };
+    return { ...DEFAULT_PREFS, ...saved, syncOffsetMs: 0 };
   } catch {
     return { ...DEFAULT_PREFS };
   }
 }
 
 function savePrefs(skipCloudPush = false, immediateCloud = false) {
+  if (!skipCloudPush) {
+    state.prefs.prefsUpdatedAt = Date.now();
+  }
   localStorage.setItem('chillfilm_nki_prefs_v1', JSON.stringify(state.prefs));
   if (!skipCloudPush && isCloudSignedIn()) {
     clearTimeout(state.prefsPushTimer);
     const pushNow = () => {
+      const updatedAt = Number(state.prefs.prefsUpdatedAt) || Date.now();
       const syncablePrefs = {
         uiLang: state.prefs.uiLang,
         primaryLang: state.prefs.primaryLang,
@@ -1606,8 +1625,9 @@ function savePrefs(skipCloudPush = false, immediateCloud = false) {
         boxOpacity: state.prefs.boxOpacity,
         skipIntroSec: state.prefs.skipIntroSec,
         geminiModel: state.prefs.geminiModel,
+        prefsUpdatedAt: updatedAt,
       };
-      cloudPushState({ prefs: syncablePrefs, prefsUpdatedAt: Date.now() }).catch(() => {});
+      cloudPushState({ prefs: syncablePrefs, prefsUpdatedAt: updatedAt }).catch(() => {});
     };
     if (immediateCloud) pushNow();
     else state.prefsPushTimer = setTimeout(pushNow, 1800);
@@ -1888,17 +1908,25 @@ async function pullCloudStateAndMerge({ silent = true, force = false, migrateLoc
       }
     }
 
-    // Merge synced subtitle preferences if server prefs exist
+    // Merge synced subtitle preferences ONLY if Cloud prefs are newer than local user toggles (prevents turned-off AI sub from flipping back ON!)
     if (data.prefs && typeof data.prefs === 'object') {
       const p = data.prefs;
-      let prefsChanged = false;
-      ['primaryLang', 'secondaryLang', 'dualSub', 'subEnabled', 'primarySize', 'secondarySize', 'primaryColor', 'secondaryColor', 'boxOpacity', 'skipIntroSec', 'geminiModel'].forEach((k) => {
-        if (p[k] !== undefined && p[k] !== state.prefs[k]) {
-          state.prefs[k] = p[k];
-          prefsChanged = true;
+      const remoteTs = Number(data.prefsUpdatedAt || p.prefsUpdatedAt || 0);
+      const localTs = Number(state.prefs.prefsUpdatedAt || 0);
+      if (!localTs || remoteTs > localTs) {
+        let prefsChanged = false;
+        ['primaryLang', 'secondaryLang', 'dualSub', 'subEnabled', 'primarySize', 'secondarySize', 'primaryColor', 'secondaryColor', 'boxOpacity', 'skipIntroSec', 'geminiModel'].forEach((k) => {
+          if (p[k] !== undefined && p[k] !== state.prefs[k]) {
+            state.prefs[k] = p[k];
+            prefsChanged = true;
+          }
+        });
+        if (remoteTs > 0) state.prefs.prefsUpdatedAt = remoteTs;
+        if (prefsChanged) {
+          savePrefs(true);
+          syncSubtitleEnabledUi();
         }
-      });
-      if (prefsChanged) savePrefs(true);
+      }
     }
 
     if (!silent) showToast('☁️ Cloud Sync completed!');
@@ -2334,7 +2362,7 @@ function renderCategories() {
   strip.innerHTML = '';
   if (nav) nav.innerHTML = '';
 
-  const desktopFeatured = ['hot', 'phim-bo', 'phim-le', 'hoat-hinh', 'han-quoc', 'au-my'];
+  const desktopFeatured = ['hot', 'short', 'hhpanda', 'phim-bo', 'phim-le', 'hoat-hinh', 'han-quoc'];
 
   CATEGORIES.forEach((c) => {
     const onPick = () => {
@@ -2550,7 +2578,7 @@ function createMovieCardElement(movie, { showQuickLike = true } = {}) {
       <span class="card-badge">AI</span>
       <span class="card-quality">${escapeHtml((movie.episode_current || movie.quality || 'HD').slice(0, 12))}</span>
       ${hasCloudSub ? '<span class="card-cloud-sub-badge" title="Đã dịch sẵn trên NKI Cloud — mở xem có Sub ngay">☁️ SUB AI</span>' : ''}
-      ${canQuickLike ? `<button type="button" class="card-quick-like-btn${isSaved ? ' saved' : ''}" data-like-slug="${escapeHtml(normSlug)}" aria-pressed="${isSaved ? 'true' : 'false'}" aria-label="${escapeHtml(likeTitle)}" title="${escapeHtml(likeTitle)}">${QUICK_HEART_SVG}</button>` : ''}
+      ${canQuickLike ? `<button type="button" class="card-quick-like-btn${isSaved ? ' saved' : ''}" style="position:absolute;bottom:7px;right:7px;z-index:8;" data-like-slug="${escapeHtml(normSlug)}" aria-pressed="${isSaved ? 'true' : 'false'}" aria-label="${escapeHtml(likeTitle)}" title="${escapeHtml(likeTitle)}">${QUICK_HEART_SVG}</button>` : ''}
       <div class="card-hover-play"><span>${SVG_ICONS.playCard}</span></div>
       ${movie.progress ? `<div class="card-progress"><div class="card-progress-fill" style="width:${Math.round(movie.progress * 100)}%"></div></div>` : ''}
     </div>
@@ -2947,7 +2975,7 @@ function renderDetailView(detail) {
         const scope = $('detailSubScopeSelect')?.value || 'lookahead10';
         const epStartSec = getSavedEpisodePosition(detail.slug, ep);
         if (state.subJob.active && isSubJobFor(detail, ep, langCode)) {
-          stopActiveSubJob(false, true);
+          stopActiveSubJob(false, true, { byUser: true });
           refreshDetailSubCardForSelection(detail, ep);
           return;
         }
@@ -3308,18 +3336,30 @@ function connectAudioCaptureTap(videoEl) {
   return state.audioCaptureDest;
 }
 
+function makeSoftClipCurve(ceiling = 0.94, samples = 2048) {
+  const curve = new Float32Array(samples);
+  const invCeil = 1 / Math.max(0.5, ceiling);
+  const norm = Math.tanh(invCeil);
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / (samples - 1) - 1;
+    curve[i] = ceiling * (Math.tanh(x * invCeil) / norm);
+  }
+  return curve;
+}
+
 function rewireWebAudioChain() {
   const ctx = state.audioCtx;
   const src = state.audioSourceNode;
   const gain = state.gainNode;
   if (!ctx || !src || !gain) return;
-  const { low, mid, high } = state.eqNodes || {};
+  const { low, mid, high, eqTrim } = state.eqNodes || {};
   const nightComp = state.compressorNode;
   const nightMakeup = state.nightMakeupNode;
   const limiter = state.limiterNode;
+  const softClip = state.softClipNode;
 
   // Disconnect internal signal nodes safely (keep optional audioCaptureDest tap intact if live recording)
-  [src, low, mid, high, nightComp, nightMakeup, gain, limiter].forEach((n) => {
+  [src, eqTrim, low, mid, high, nightComp, nightMakeup, gain, limiter, softClip].forEach((n) => {
     try { n?.disconnect(); } catch { /* ignore */ }
   });
 
@@ -3329,6 +3369,10 @@ function rewireWebAudioChain() {
 
   let cursor = src;
   if (needEq) {
+    if (eqTrim) {
+      cursor.connect(eqTrim);
+      cursor = eqTrim;
+    }
     cursor.connect(low);
     low.connect(mid);
     mid.connect(high);
@@ -3342,7 +3386,12 @@ function rewireWebAudioChain() {
   cursor.connect(gain);
   if (needLimiter) {
     gain.connect(limiter);
-    limiter.connect(ctx.destination);
+    if (softClip) {
+      limiter.connect(softClip);
+      softClip.connect(ctx.destination);
+    } else {
+      limiter.connect(ctx.destination);
+    }
   } else {
     // True bit-clean transparent path (zero compressor/EQ coloration!)
     gain.connect(ctx.destination);
@@ -3372,6 +3421,8 @@ function ensureWebAudioDsp(videoEl, { force = false } = {}) {
       ctx = new AC();
     }
     const src = ctx.createMediaElementSource(videoEl);
+    const eqTrim = ctx.createGain();
+    eqTrim.gain.value = 0.82; // -1.7dB headroom before EQ bands so boosted bass/treble never clips
     const low = ctx.createBiquadFilter();
     low.type = 'lowshelf';
     low.frequency.value = 180;
@@ -3391,18 +3442,22 @@ function ensureWebAudioDsp(videoEl, { force = false } = {}) {
     compressor.attack.value = 0.012;
     compressor.release.value = 0.25;
     const nightMakeup = ctx.createGain();
-    nightMakeup.gain.value = 1.22;
+    nightMakeup.gain.value = 1.18;
 
     const gain = ctx.createGain();
     gain.gain.value = state.volumeScale;
 
-    // Post-gain Safety Output Limiter prevents digital clipping/crackling at 120%-200% boost or EQ boost!
+    // Post-gain Safety Output Limiter + Sample-Accurate tanh Soft-Clipper prevents digital crackling at >100% boost!
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -1.5;
-    limiter.knee.value = 4;
-    limiter.ratio.value = 14;
-    limiter.attack.value = 0.002;
-    limiter.release.value = 0.08;
+    limiter.threshold.value = -3.0;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 16;
+    limiter.attack.value = 0.001;
+    limiter.release.value = 0.09;
+
+    const softClip = ctx.createWaveShaper();
+    softClip.curve = makeSoftClipCurve(0.94);
+    softClip.oversample = '2x';
 
     state.audioCtx = ctx;
     state.audioSourceNode = src;
@@ -3410,7 +3465,8 @@ function ensureWebAudioDsp(videoEl, { force = false } = {}) {
     state.compressorNode = compressor;
     state.nightMakeupNode = nightMakeup;
     state.limiterNode = limiter;
-    state.eqNodes = { low, mid, high };
+    state.softClipNode = softClip;
+    state.eqNodes = { low, mid, high, eqTrim };
     state.audioCaptureDest = null;
     state.audioCaptureConnected = false;
 
@@ -3557,8 +3613,9 @@ function applyVolumeBoost(scale) {
 
   const hudVol = $('hudVolSlider');
   if (hudVol) {
-    hudVol.value = pct;
-    hudVol.style.setProperty('--pct', `${Math.min(100, pct / 2)}%`);
+    const hudClamped = Math.min(100, pct);
+    hudVol.value = hudClamped;
+    hudVol.style.setProperty('--pct', `${hudClamped}%`);
     hudVol.classList.toggle('boosted', pct > 100);
   }
   const hudPct = $('hudVolPct');
@@ -4013,7 +4070,7 @@ function updateMediaSession(movie, episode) {
 /* ==================== UNIFIED AI SUBTITLE ENGINE (PARALLEL SRT + 10-MIN HLS LOOKAHEAD AUDIO + SURGICAL GAP REPAIR) ==================== */
 const HLS_LOOKAHEAD_TARGET_MS = 10 * 60 * 1000; // Minimum 10 minutes pre-translated ahead of playhead
 const HLS_LOOKAHEAD_REFILL_MS = 7 * 60 * 1000;  // Refill back to 10 min whenever ahead-buffer drops < 7 min
-const HLS_AUDIO_WINDOW_SEC = 68;                // ~68s overlapped ADTS AAC -> ~60% fewer AI calls, zero mid-clip cutoff!
+const HLS_AUDIO_WINDOW_SEC = 36;                // ~36s precision ADTS AAC windows -> zero timestamp drift + exact Whisper word alignment!
 const HLS_AUDIO_CONCURRENCY = 2;                // 2 steady parallel workers -> prevents burst 429/504 holes!
 const SRT_BATCH_SIZE = 95;                      // Larger Hybrid batches (within /api/ai/translate 120-line limit)
 const SRT_CONCURRENCY = 3;                      // 3 parallel SRT batches -> full 1,200-line film in ~6-10s!
@@ -4436,9 +4493,12 @@ async function refreshDetailSubCardForSelection(detail, episode) {
   });
 }
 
-function stopActiveSubJob(silent = false, keepCues = true) {
+function stopActiveSubJob(silent = false, keepCues = true, { byUser = false } = {}) {
   const j = state.subJob;
-  const wasActive = j.active;
+  const wasActive = j.active || state.audioSubActive;
+  if (byUser) {
+    j.userStopped = true;
+  }
   // Flush any in-progress translated audio/SRT cues to IndexedDB & Cloud BEFORE aborting so closing never loses work!
   if (j.movie && j.episode && Array.isArray(j.cues) && j.cues.length >= 3) {
     const snapDoneWins = j.hlsDoneWindowSet ? [...j.hlsDoneWindowSet] : [];
@@ -4554,6 +4614,7 @@ async function runParallelSrtTranslation({ job, jobId, movie, episode, cues, sou
       sourceCues: cues, primaryCues: cues, isFullyTranslated: true, translatedCount: cues.length, pushCloud: true,
     });
     syncAllSubProgressUi();
+    autoAlignLoadedSrtWithHls(movie, episode, cues).catch(() => {});
     showToast(`✅ Đã nạp Sub ${targetLang.name} gốc (${cues.length} câu) — Bấm Xem ngay!`);
     return;
   }
@@ -4664,6 +4725,7 @@ async function runParallelSrtTranslation({ job, jobId, movie, episode, cues, sou
     sourceCues: cues, primaryCues: job.cues, isFullyTranslated: true, translatedCount: cues.length, pushCloud: true,
   });
   syncAllSubProgressUi();
+  autoAlignLoadedSrtWithHls(movie, episode, job.cues).catch(() => {});
   showToast(`✅ Đã dịch xong 100% Sub ${targetLang.name} (${cues.length} câu)! Bấm Xem ngay!`);
 }
 
@@ -4682,7 +4744,7 @@ function getPreviousContextLines(cues, beforeMs, count = 4) {
 }
 
 async function transcribeSingleHlsAudioWindow({ win, job, targetLang, movieCtx, signal, retrySensitive = false }) {
-  const { audioBase64, mimeType, byteLength, adtsBytes } = await extractHlsWindowAdtsBase64(win, job.hlsKeyCache, signal);
+  const { audioBase64, mimeType, byteLength, adtsBytes, segmentTimeline } = await extractHlsWindowAdtsBase64(win, job.hlsKeyCache, signal);
   if (!audioBase64 || byteLength < 512) return { cues: [], byteLength: byteLength || 0, skippedSilence: false };
 
   // #2 Conservative client-side VAD / Digital Silence Pre-check: skip 100% blank silence clips to save quota & prevent hallucinations!
@@ -4693,7 +4755,7 @@ async function transcribeSingleHlsAudioWindow({ win, job, targetLang, movieCtx, 
     }
   }
 
-  // #1 Rolling Context: feed the last 4 preceding lines so pronouns, honorifics & names stay 100% consistent across 28s windows!
+  // #1 Rolling Context: feed the last 4 preceding lines so pronouns, honorifics & names stay 100% consistent across 36s windows!
   const previousLines = getPreviousContextLines(job?.cues || state.primaryCues, win.startMs, 4);
 
   const attemptCall = async () => {
@@ -4705,6 +4767,7 @@ async function transcribeSingleHlsAudioWindow({ win, job, targetLang, movieCtx, 
         mimeType,
         chunkStartOffsetMs: win.startMs,
         chunkDurationMs: win.durationMs,
+        segmentTimeline,
         targetLang: targetLang.code,
         model: state.prefs.geminiModel,
         costMode,
@@ -4724,6 +4787,7 @@ async function transcribeSingleHlsAudioWindow({ win, job, targetLang, movieCtx, 
       mimeType,
       chunkStartOffsetMs: win.startMs,
       chunkDurationMs: win.durationMs,
+      segmentTimeline,
       targetLang: targetLang.code,
       apiKey: state.prefs.geminiApiKey,
       groqApiKey: groqKey,
@@ -5037,6 +5101,10 @@ async function runHlsLookaheadAudioJob({ job, jobId, movie, episode, targetLang,
   job.phase = 'discovering';
   job.percent = 4;
   job.message = '🎙 Không có file SRT — Đang đọc luồng âm thanh HLS để dịch trước 10 phút...';
+  if (isCurrentPlayerMatch(movie, episode, targetLang.code)) {
+    state.prefs.syncOffsetMs = getMovieSyncOffsetMs(movie.slug, episode, true);
+    syncQuickOffsetLabels(state.prefs.syncOffsetMs);
+  }
   syncAllSubProgressUi();
 
   const { segments, totalDurationMs } = await parseHlsMediaSegments(episode.link_m3u8, job.abortCtrl?.signal);
@@ -5079,6 +5147,7 @@ async function runHlsLookaheadAudioJob({ job, jobId, movie, episode, targetLang,
  */
 async function maybeRefillHlsLookahead(curSec, { forceJump = false } = {}) {
   const j = state.subJob;
+  if (!state.prefs.subEnabled || j.userStopped) return;
   if (!state.currentMovie || !state.currentEpisode) return;
   if (!j.audioMode || !j.hlsWindows.length) return;
   if (!isSubJobFor(state.currentMovie, state.currentEpisode, state.prefs.primaryLang)) return;
@@ -5474,6 +5543,12 @@ let _lastHeatmapKey = '';
 function renderSubCoverageHeatmap() {
   const bar = $('subCoverageBar');
   if (!bar) return;
+  if (!state.prefs.subEnabled) {
+    bar.classList.remove('visible');
+    if (bar.innerHTML) bar.innerHTML = '';
+    _lastHeatmapKey = '';
+    return;
+  }
   const video = $('videoEl');
   const durMs = Math.round(((video?.duration && Number.isFinite(video.duration)) ? video.duration * 1000 : 0) || state.subJob?.totalDurationMs || 0);
   const cues = state.primaryCues || [];
@@ -5766,14 +5841,28 @@ async function startUnifiedAiSubJob({
   localCues = null,
   localLabel = '',
   preferAudioOnly = false,
+  explicitUserTrigger = false,
 } = {}) {
   if (!movie || !episode) return;
+  const isManualStart = Boolean(explicitUserTrigger || initiatedFrom === 'detail' || forceRetranslate || (Array.isArray(localCues) && localCues.length));
+  if (isManualStart) {
+    state.subJob.userStopped = false;
+    if (!state.prefs.subEnabled && isCurrentPlayerMatch(movie, episode)) {
+      state.prefs.subEnabled = true;
+      if ($('subEnableToggle')) $('subEnableToggle').checked = true;
+      savePrefs(false, true);
+      syncSubtitleEnabledUi();
+    }
+  } else if (!state.prefs.subEnabled || (state.subJob?.userStopped && isSubJobFor(movie, episode, langCode || state.prefs.primaryLang))) {
+    return;
+  }
   const targetLang = resolveLanguage(langCode || state.prefs.primaryLang || 'vi');
 
   // Stop any previous running job cleanly
   stopActiveSubJob(true, true);
 
   const j = state.subJob;
+  j.userStopped = false;
   const jobId = ++j.id;
   j.active = true;
   j.mode = '';
@@ -6198,7 +6287,8 @@ function startLiveMediaRecorderFallback() {
 
 function startWebAiAudioSub(scope = 'lookahead10') {
   if (state.audioSubActive || (state.subJob.active && state.subJob.mode === 'hls-audio')) {
-    stopActiveSubJob(false, true);
+    stopActiveSubJob(false, true, { byUser: true });
+    showToast('⏹ Đã tắt chế độ dịch AI — sẽ không tự bật lại!');
     return;
   }
   if (!hasAiAudioCredentials()) {
@@ -6207,6 +6297,14 @@ function startWebAiAudioSub(scope = 'lookahead10') {
     return;
   }
   if (!state.currentMovie || !state.currentEpisode) return;
+
+  state.subJob.userStopped = false;
+  if (!state.prefs.subEnabled) {
+    state.prefs.subEnabled = true;
+    if ($('subEnableToggle')) $('subEnableToggle').checked = true;
+    savePrefs(false, true);
+    syncSubtitleEnabledUi();
+  }
 
   const curSec = Math.floor($('videoEl')?.currentTime || 0);
   if (state.currentEpisode.link_m3u8?.includes('.m3u8')) {
@@ -6220,6 +6318,7 @@ function startWebAiAudioSub(scope = 'lookahead10') {
       startSec: curSec,
       initiatedFrom: 'player',
       preferAudioOnly: true,
+      explicitUserTrigger: true,
     });
     return;
   }
@@ -7268,11 +7367,12 @@ function openPlayer(movie, episode, startSec = 0, { preserveFailover = false, pr
 
   state.currentMovie = movie;
   state.currentEpisode = episode;
-  state.prefs.syncOffsetMs = getMovieSyncOffsetMs(movie.slug, episode);
-  if ($('hudQuickSyncVal')) {
-    const off = state.prefs.syncOffsetMs || 0;
-    $('hudQuickSyncVal').textContent = off === 0 ? '0s' : `${off > 0 ? '+' : ''}${(off / 1000).toFixed(1)}s`;
+  if (state.prefs.subEnabled && state.subJob && !isSubJobFor(movie, episode, state.prefs.primaryLang)) {
+    state.subJob.userStopped = false;
   }
+  state.prefs.syncOffsetMs = getMovieSyncOffsetMs(movie.slug, episode, false);
+  syncQuickOffsetLabels(state.prefs.syncOffsetMs);
+  syncSubtitleEnabledUi();
   closeInlineSubEditor();
   _lastHeatmapKey = '';
   syncBrowserUrl({ movie, episode, playing: true }, { push: true });
@@ -7609,16 +7709,118 @@ function setControlsVisible(show, hideDelayMs = 1800) {
 }
 
 /* ==================== UNIVERSAL AI SUBTITLES IN WEB PLAYER ==================== */
+function syncSubtitleEnabledUi() {
+  const on = Boolean(state.prefs.subEnabled);
+  const lang = resolveLanguage(state.prefs.primaryLang);
+  const pill = $('hudSubLangPill');
+  if (pill) {
+    pill.textContent = on ? `CC • ${lang.badge}` : 'CC • OFF';
+    pill.classList.toggle('sub-off', !on);
+  }
+  if ($('subEnableToggle')) $('subEnableToggle').checked = on;
+  if ($('hudQuickSyncGroup')) $('hudQuickSyncGroup').style.display = on ? '' : 'none';
+  if ($('hudInstant30sBtn')) $('hudInstant30sBtn').style.display = on ? '' : 'none';
+  if (!on) {
+    if ($('hudSubStatus')) $('hudSubStatus').textContent = '🔇 Đã tắt phụ đề';
+    if ($('hudAudioSubPrompt')) $('hudAudioSubPrompt').style.display = 'none';
+    setHudSubProgress(0, false);
+    renderSubCoverageHeatmap();
+    renderActiveSubtitle(0);
+  } else if ($('hudSubStatus') && state.subStatusText) {
+    $('hudSubStatus').textContent = state.subStatusText;
+  }
+}
+
+let _srtAutoAlignInFlightKey = '';
+async function autoAlignLoadedSrtWithHls(movie, episode, cues, { manualTrigger = false } = {}) {
+  if (!movie || !episode || !Array.isArray(cues) || cues.length < 10) {
+    if (manualTrigger) showToast('⚠️ Chưa có đủ câu phụ đề để tự canh giờ!');
+    return null;
+  }
+  if (!manualTrigger && isCurrentSubAudioMode()) return null;
+  if (manualTrigger && isCurrentSubAudioMode()) {
+    setMovieSyncOffsetMs(movie.slug, 0, episode, { isAudioMode: true, markManual: true });
+    showToast('🎯 Sub AI Audio đã khớp trực tiếp sóng âm gốc (0.0s)!');
+    return { offsetMs: 0 };
+  }
+  if (!episode.link_m3u8?.includes('.m3u8')) {
+    if (manualTrigger) showToast('⚠️ Tự canh chuẩn hỗ trợ luồng HLS (.m3u8)');
+    return null;
+  }
+  const srvKey = getServerSyncStorageKey(movie.slug, episode, false);
+  if (!manualTrigger && state.movieSyncMap?.[`${srvKey}|manual`]) {
+    return null;
+  }
+  if (!manualTrigger && _srtAutoAlignInFlightKey === srvKey) return null;
+  _srtAutoAlignInFlightKey = srvKey;
+
+  try {
+    if (manualTrigger) showToast('🎯 Đang phân tích sóng âm thanh phim để tự khớp chuẩn phụ đề...');
+    const parsed = await parseHlsMediaSegments(episode.link_m3u8);
+    const segs = parsed?.segments || [];
+    if (segs.length < 4) return null;
+
+    // Sample a ~64s dialogue-rich region around playhead (manual) or after studio intro (>30s)
+    const videoSec = Number($('videoEl')?.currentTime || 0);
+    let anchorMs = manualTrigger && videoSec > 15 ? Math.round(videoSec * 1000) : 45000;
+    if (!manualTrigger) {
+      const denseCue = cues.find((c) => (c.startMs || 0) >= 35000 && (c.text || '').trim().length >= 8) || cues[Math.min(5, cues.length - 1)];
+      if (denseCue?.startMs) anchorMs = Math.max(15000, denseCue.startMs - 8000);
+    }
+    const probeWindows = buildHlsAudioWindows(segs, 64);
+    const probeWin = probeWindows.find((w) => w.endMs > anchorMs + 20000 && w.startMs <= anchorMs + 15000) || probeWindows[Math.min(1, probeWindows.length - 1)];
+    if (!probeWin) return null;
+
+    const extracted = await extractHlsWindowAdtsBase64(probeWin, new Map());
+    if (!extracted?.adtsBytes || extracted.adtsBytes.length < 4096) return null;
+
+    const res = await detectSrtSyncOffsetFromAdts(extracted.adtsBytes, probeWin.startMs, cues, {
+      minOffsetMs: -60000,
+      maxOffsetMs: 60000,
+    });
+    if (!res) {
+      if (manualTrigger) showToast('ℹ️ Phụ đề hiện tại đã khá khớp hoặc đoạn này ít lời thoại!');
+      return null;
+    }
+    if (manualTrigger || (Math.abs(res.offsetMs) >= 500 && res.confidence >= 0.32)) {
+      if (isCurrentPlayerMatch(movie, episode)) {
+        setMovieSyncOffsetMs(movie.slug, res.offsetMs, episode, { isAudioMode: false, markManual: manualTrigger });
+      } else {
+        state.movieSyncMap[srvKey] = res.offsetMs;
+        try { localStorage.setItem(MOVIE_SYNC_STORAGE_KEY, JSON.stringify(state.movieSyncMap)); } catch { /* ignore */ }
+      }
+      const secStr = `${res.offsetMs >= 0 ? '+' : ''}${(res.offsetMs / 1000).toFixed(2).replace(/0$/, '').replace(/\.$/, '.0')}s`;
+      if (manualTrigger || Math.abs(res.offsetMs) >= 650) {
+        showToast(`🎯 Đã tự canh chuẩn giờ phụ đề (${secStr})!`);
+      }
+    }
+    return res;
+  } catch {
+    return null;
+  } finally {
+    if (_srtAutoAlignInFlightKey === srvKey) _srtAutoAlignInFlightKey = '';
+  }
+}
+
 function updateSubStatusBadge(text) {
   state.subStatusText = text;
   const lang = resolveLanguage(state.prefs.primaryLang);
+  if (!state.prefs.subEnabled) {
+    if ($('hudSubStatus')) $('hudSubStatus').textContent = '🔇 Đã tắt phụ đề';
+    if ($('hudSubLangPill')) {
+      $('hudSubLangPill').textContent = 'CC • OFF';
+      $('hudSubLangPill').classList.add('sub-off');
+    }
+    return;
+  }
   $('hudSubStatus').textContent = text;
   $('hudSubLangPill').textContent = `CC • ${lang.badge}`;
+  $('hudSubLangPill')?.classList.remove('sub-off');
 }
 
 /* ==================== BACKGROUND NEXT-EPISODE AI PRE-TRANSLATION (ZERO-WAIT BINGE) ==================== */
 async function maybePreTranslateNextEpisode(curSec, durSec) {
-  if (!state.prefs.subEnabled || !state.currentMovie || !state.currentEpisode) return;
+  if (!state.prefs.subEnabled || state.subJob?.userStopped || !state.currentMovie || !state.currentEpisode) return;
   if (!durSec || !Number.isFinite(durSec) || durSec < 180) return;
   const ratio = curSec / durSec;
   const remaining = durSec - curSec;
@@ -7747,15 +7949,18 @@ async function maybePreTranslateNextEpisode(curSec, durSec) {
                   mimeType: extracted.mimeType || 'audio/aac',
                   chunkStartOffsetMs: win.startMs,
                   chunkDurationMs: win.durationMs,
+                  segmentTimeline: extracted.segmentTimeline,
                   targetLang: targetLang.code,
                   model: state.prefs.geminiModel,
                   movieContext: movieCtx,
                 }).catch(() => null)
               : await transcribeAudioChunkDirect({
                   audioBase64: extracted.audioBase64,
+                  adtsBytes: extracted.adtsBytes,
                   mimeType: extracted.mimeType || 'audio/aac',
                   chunkStartOffsetMs: win.startMs,
                   chunkDurationMs: win.durationMs,
+                  segmentTimeline: extracted.segmentTimeline,
                   targetLang: targetLang.code,
                   apiKey: state.prefs.geminiApiKey,
                   modelId: state.prefs.geminiModel,
@@ -7839,6 +8044,14 @@ async function autoLoadSubtitlesForMovie(movie, episode, startSec = 0) {
   const targetLang = resolveLanguage(state.prefs.primaryLang);
   state.liveAudioFallbackCue = null;
 
+  if (!state.prefs.subEnabled) {
+    syncSubtitleEnabledUi();
+    return;
+  }
+  if (state.subJob?.userStopped && isSubJobFor(movie, episode, targetLang.code)) {
+    return;
+  }
+
   // SEAMLESS HANDOFF: If user already started pre-translating this exact episode on the Detail Page,
   // attach immediately without canceling or losing progress!
   if (isSubJobFor(movie, episode, targetLang.code) && (state.subJob.active || state.subJob.cues.length >= 3)) {
@@ -7912,6 +8125,11 @@ async function autoLoadSubtitlesForMovie(movie, episode, startSec = 0) {
     state.primaryCues = cached.primaryCues;
     state.lastSubSourceLang = cached.sourceLangCode || 'auto';
     state.lastSubTrackLabel = cached.trackLabel || `Sub ${targetLang.badge}`;
+    state.prefs.syncOffsetMs = getMovieSyncOffsetMs(movie.slug, episode, Boolean(cached.audioMode));
+    syncQuickOffsetLabels(state.prefs.syncOffsetMs);
+    if (!cached.audioMode) {
+      autoAlignLoadedSrtWithHls(movie, episode, state.primaryCues).catch(() => {});
+    }
 
     const wantSec = state.prefs.dualSub && state.prefs.secondaryLang !== 'off';
     if (wantSec && cached.secondaryCues?.length && cached.secondaryLangCode === state.prefs.secondaryLang) {
@@ -10542,6 +10760,12 @@ function init() {
       showGestureToast(`⏱ Sub: ${state.prefs.syncOffsetMs >= 0 ? '+' : ''}${(state.prefs.syncOffsetMs / 1000).toFixed(1)}s`);
     };
   }
+  if ($('hudAutoSyncBtn')) {
+    $('hudAutoSyncBtn').onclick = (e) => {
+      e.stopPropagation();
+      autoAlignLoadedSrtWithHls(state.currentMovie, state.currentEpisode, state.primaryCues, { manualTrigger: true });
+    };
+  }
   if ($('subCoverageBar')) {
     $('subCoverageBar').onclick = (e) => {
       e.stopPropagation();
@@ -10769,7 +10993,8 @@ function init() {
       video.style.filter = `brightness(${state.brightness})`;
       showGestureToast(`☀ Độ sáng ${Math.round(state.brightness * 100)}%`);
     } else if (touchStart.mode === 'vol') {
-      applyVolumeBoost(touchStart.vol - (dy / 240) * 2.0);
+      const maxTouchVol = state.volumeScale > 1.01 ? 2.0 : 1.0;
+      applyVolumeBoost(Math.min(maxTouchVol, touchStart.vol - (dy / 240) * 1.2));
       const pct = Math.round(state.volumeScale * 100);
       showGestureToast(pct > 100 ? `🔊 ${pct}% BOOST` : `🔊 ${pct}%`);
     } else if (touchStart.mode === 'seek') {
@@ -10810,7 +11035,12 @@ function init() {
     if (e.code === 'Space') { e.preventDefault(); video.paused ? video.play() : video.pause(); }
     else if (e.key === 'ArrowLeft' || k === 'j') { video.currentTime = Math.max(0, video.currentTime - 10); showGestureToast('⏪ -10s'); }
     else if (e.key === 'ArrowRight' || k === 'l') { video.currentTime = Math.min(video.duration || 0, video.currentTime + 10); showGestureToast('+10s ⏩'); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); applyVolumeBoost(state.volumeScale + 0.1); showGestureToast(`🔊 ${Math.round(state.volumeScale * 100)}%`); }
+    else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const maxKeyVol = state.volumeScale > 1.01 ? 2.0 : 1.0;
+      applyVolumeBoost(Math.min(maxKeyVol, state.volumeScale + 0.1));
+      showGestureToast(`🔊 ${Math.round(state.volumeScale * 100)}%`);
+    }
     else if (e.key === 'ArrowDown') { e.preventDefault(); applyVolumeBoost(state.volumeScale - 0.1); showGestureToast(`🔊 ${Math.round(state.volumeScale * 100)}%`); }
     else if (/^[0-9]$/.test(e.key) && video.duration > 10) {
       const pct = Number(e.key) * 10;
@@ -10897,7 +11127,25 @@ function init() {
       showToast('Không đọc được định dạng file phụ đề!');
     }
   };
-  $('subEnableToggle').onchange = (e) => { state.prefs.subEnabled = e.target.checked; savePrefs(); renderActiveSubtitle(video.currentTime * 1000); };
+  $('subEnableToggle').onchange = (e) => {
+    const enabled = Boolean(e.target.checked);
+    state.prefs.subEnabled = enabled;
+    if (!enabled) {
+      stopActiveSubJob(true, true, { byUser: true });
+      stopTtsSpeech();
+      savePrefs(false, true);
+      syncSubtitleEnabledUi();
+      showToast('🔇 Đã tắt phụ đề & dừng chế độ dịch AI');
+      return;
+    }
+    state.subJob.userStopped = false;
+    savePrefs(false, true);
+    syncSubtitleEnabledUi();
+    renderActiveSubtitle((video.currentTime || 0) * 1000);
+    if (state.currentMovie && state.currentEpisode && state.primaryCues.length < 3) {
+      autoLoadSubtitlesForMovie(state.currentMovie, state.currentEpisode, Math.floor(video.currentTime || 0));
+    }
+  };
   $('dualSubToggle').onchange = (e) => {
     state.prefs.dualSub = e.target.checked;
     savePrefs();
@@ -10926,6 +11174,9 @@ function init() {
   $('syncPlusFineBtn')?.addEventListener('click', () => setMovieSyncOffsetMs(state.currentMovie?.slug, (state.prefs.syncOffsetMs || 0) + 250));
   $('syncPlusBtn').onclick = () => setMovieSyncOffsetMs(state.currentMovie?.slug, (state.prefs.syncOffsetMs || 0) + 500);
   $('syncResetBtn').onclick = () => setMovieSyncOffsetMs(state.currentMovie?.slug, 0);
+  $('modalAutoSyncBtn')?.addEventListener('click', () => {
+    autoAlignLoadedSrtWithHls(state.currentMovie, state.currentEpisode, state.primaryCues, { manualTrigger: true });
+  });
   $('syncRangeSlider')?.addEventListener('input', (e) => setMovieSyncOffsetMs(state.currentMovie?.slug, Number(e.target.value)));
 
   // Night Audio Mode, Mobile Quick Strip & Shortcuts Modal
@@ -11291,7 +11542,7 @@ function init() {
 
   // PWA Service Worker Registration & Native Install Prompt (#8)
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js?v=31').catch(() => {});
   }
   window.addEventListener('beforeinstallprompt', (ev) => {
     ev.preventDefault();

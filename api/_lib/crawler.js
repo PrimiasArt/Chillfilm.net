@@ -27,6 +27,22 @@ import {
 
 export const VERIFIED_BUILTIN_SOURCES = [
   {
+    id: 'builtin_hhpanda',
+    name: 'HHPanda 3D Donghua & Anime 4K',
+    sourceType: 'HHPANDA_HTML',
+    baseUrl: 'https://hhpanda.st',
+    countryHint: '3D Donghua & Vietsub 4K',
+    priority: 6,
+  },
+  {
+    id: 'builtin_hhpanda_site',
+    name: 'HHPanda Vietsub FHD Mirror',
+    sourceType: 'HHPANDA_HTML',
+    baseUrl: 'https://hhpanda.site',
+    countryHint: '3D Donghua & Anime FHD',
+    priority: 7,
+  },
+  {
     id: 'builtin_suoni',
     name: 'Suoni Ultra-Fast Cinema',
     sourceType: 'MACCMS_JSON',
@@ -177,6 +193,54 @@ export const VERIFIED_BUILTIN_SOURCES = [
     baseUrl: 'https://sdzyapi.com/api.php/provide/vod',
     countryHint: 'Global (126k+ Catalog)',
     priority: 32,
+  },
+  {
+    id: 'builtin_rycj',
+    name: 'Ruyi Global & Short Drama',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://cj.rycjapi.com/api.php/provide/vod',
+    countryHint: 'Global & Short Drama',
+    priority: 33,
+  },
+  {
+    id: 'builtin_haohua',
+    name: 'Haohua HD & Short Drama',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://hhzyapi.com/api.php/provide/vod',
+    countryHint: 'Global (119k+ & Short)',
+    priority: 34,
+  },
+  {
+    id: 'builtin_uku88',
+    name: 'Uku88 Global Cinema',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://api.ukuapi88.com/api.php/provide/vod',
+    countryHint: 'Global & Short VOD',
+    priority: 35,
+  },
+  {
+    id: 'builtin_tyys',
+    name: 'Tianya Cinema & Short Drama',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://tyyszy.com/api.php/provide/vod',
+    countryHint: 'Global & Short Drama',
+    priority: 35,
+  },
+  {
+    id: 'builtin_modu_cc',
+    name: 'Modu Short & Anime Hub',
+    sourceType: 'MACCMS_JSON',
+    baseUrl: 'https://caiji.moduapi.cc/api.php/provide/vod',
+    countryHint: 'Short Films & Anime',
+    priority: 35,
+  },
+  {
+    id: 'builtin_blender_open',
+    name: 'Blender Open Shorts & Cinema',
+    sourceType: 'PEERTUBE_JSON',
+    baseUrl: 'https://video.blender.org',
+    countryHint: 'Indie Animated Shorts',
+    priority: 36,
   },
   {
     id: 'builtin_wikimedia',
@@ -425,11 +489,16 @@ async function probeAndCrawlSingleSource(source, blockedTerms) {
     const items = await fetchFromDynamicSource(source, { page: 1, blockedTerms });
     const latencyMs = Date.now() - t0;
     const ok = items.length > 0;
+    const catTag = source.sourceType === 'HHPANDA_HTML'
+      ? 'hhpanda'
+      : source.sourceType === 'PEERTUBE_JSON'
+        ? 'short'
+        : 'custom';
     return {
       source,
       ok,
       latencyMs,
-      items: items.map((m) => ({ ...m, categoryTag: 'custom' })),
+      items: items.map((m) => ({ ...m, categoryTag: catTag })),
       blockedCount: 0,
       totalRemote: items.length,
       error: ok ? '' : 'Empty or unreachable endpoint',

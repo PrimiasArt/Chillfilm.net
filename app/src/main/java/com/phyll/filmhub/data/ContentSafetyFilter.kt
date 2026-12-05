@@ -21,7 +21,7 @@ object ContentSafetyFilter {
         "phim-cap-3", "cap-3", "phim-nguoi-lon", "phim-khieu-dam", "khieu-dam", "clip-nong",
         "uncensored", "av", "cam", "webcam", "onlyfans", "luan-ly",
         "伦理片", "伦理", "理论片", "理论", "福利", "福利片", "情色", "色情", "里番", "里番动漫",
-        "午夜", "写真", "成人", "无码", "有码", "無修正", "アダルト"
+        "午夜", "写真", "成人", "无码", "有码", "無修正", "アダルト", "擦边", "擦边短剧"
     )
 
     private val MAINSTREAM_SAFE_WHITELIST = listOf(
@@ -39,7 +39,7 @@ object ContentSafetyFilter {
             "\\b(?:hentai|jav\\s*hd|jav\\s*sub|av\\s*idol|uncensored\\s*jav|softcore|erotica|xxx)\\b",
             "\\b(?:fc2[-_\\s]?ppv|ssis|stars|ipx|ipzz|mide|midv|abp|abw|pred|juq|jul|sone|sdde|snis|meyd|dasd|kawd|ebod|pppd|rbd|shkd|atid|adn|miaa|miab|cawd|venx|blk|hmn|dldss|fsdss|1pondo|caribbeancom|heyzo|tokyo[-_\\s]?hot)[-_\\s]?\\d{2,6}\\b",
             "(?:phim\\s*sex|phim\\s*heo|phim\\s*cấp\\s*3|phim\\s*cap\\s*3|phim\\s*khiêu\\s*dâm|phim\\s*khieu\\s*dam|clip\\s*nóng|clip\\s*nong|sex\\s*không\\s*che|jav\\s*không\\s*che|phim\\s*người\\s*lớn)",
-            "(?:无码|有码|中出|巨乳|人妻|痴汉|里番|色情片|三级片|倫理片|伦理片|福利片|アダルト|無修正)"
+            "(?:无码|有码|中出|巨乳|人妻|痴汉|里番|色情片|三级片|倫理片|伦理片|福利片|アダルト|無修正|擦边短剧)"
         ).joinToString("|"),
         RegexOption.IGNORE_CASE
     )
@@ -89,7 +89,8 @@ object ContentSafetyFilter {
             rawLower.contains("色情") ||
             rawLower.contains("里番") ||
             rawLower.contains("午夜") ||
-            rawLower.contains("成人")
+            rawLower.contains("成人") ||
+            rawLower.contains("擦边")
     }
 
     fun isBlockedRaw(

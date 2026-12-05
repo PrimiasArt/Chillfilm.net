@@ -6,6 +6,8 @@ enum class CountryCategory(
     val flagEmoji: String
 ) {
     ALL("all", "Mới & Hot", "🔥"),
+    SHORT("short", "Phim Ngắn", "📱"),
+    HHPANDA("hhpanda", "HHPanda 3D", "🐼"),
     YOUTUBE("yt", "YouTube Phim", "▶️"),
     THAILAND("th", "Thái Lan", "🇹🇭"),
     KOREA("kr", "Hàn Quốc", "🇰🇷"),
@@ -20,6 +22,8 @@ enum class CountryCategory(
         fun fromSlugOrName(raw: String): CountryCategory {
             val normalized = raw.lowercase().trim()
             return when {
+                normalized.contains("short") || normalized.contains("phim-ngan") || normalized.contains("短剧") -> SHORT
+                normalized.contains("hhpanda") -> HHPANDA
                 normalized.contains("youtube") || normalized == "yt" -> YOUTUBE
                 normalized.contains("thái") || normalized.contains("thai") || normalized == "th" -> THAILAND
                 normalized.contains("hàn") || normalized.contains("han-quoc") || normalized.contains("korea") || normalized == "kr" -> KOREA

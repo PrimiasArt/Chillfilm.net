@@ -321,6 +321,17 @@ fun PlayerScreen(
         )
     }
 
+    // Immediately stop or resume AI translation jobs when user toggles Subtitles OFF/ON
+    LaunchedEffect(subtitleConfig.subtitlesEnabled) {
+        subtitleManager.setSubtitlesEnabled(
+            enabled = subtitleConfig.subtitlesEnabled,
+            movie = movie,
+            episode = episode,
+            config = subtitleConfig,
+            geminiApiKey = geminiApiKey
+        )
+    }
+
     val renderState by subtitleManager.renderState.collectAsState()
     val preFlightState by subtitleManager.preFlightState.collectAsState()
     val availableTracks by subtitleManager.availableTracks.collectAsState()

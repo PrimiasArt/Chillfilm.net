@@ -222,6 +222,43 @@ class MovieRepository {
                 }
             }
 
+            CountryCategory.SHORT -> {
+                val cloudShortDef = async { CloudSyncClient.browseCloudCategory("short").getOrDefault(emptyList()) }
+                val localShortDef = async { modernSource.fetchByCountry(CountryCategory.SHORT, 24) }
+                val mergedShort = ContentSafetyFilter.filterSafe(
+                    (cloudShortDef.await() + localShortDef.await()).distinctBy { it.id }
+                )
+                cacheAll(mergedShort)
+                if (mergedShort.isNotEmpty()) {
+                    sections.add(
+                        CatalogSection(
+                            id = "cat_short_drama",
+                            title = "📱 Phim Ngắn & Short Drama Mới Nhất",
+                            subtitle = "Tổng hợp Phim Ngắn Việt, Hoa Ngữ (短剧) & Open Short Films • Có AI Sub",
+                            movies = mergedShort
+                        )
+                    )
+                }
+            }
+
+            CountryCategory.HHPANDA -> {
+                val cloudHhDef = async { CloudSyncClient.browseCloudCategory("hhpanda").getOrDefault(emptyList()) }
+                val fallback3dDef = async { modernSource.fetchByCountry(CountryCategory.HHPANDA, 20) }
+                val hhItems = ContentSafetyFilter.filterSafe(cloudHhDef.await())
+                val merged = if (hhItems.isNotEmpty()) hhItems else ContentSafetyFilter.filterSafe(fallback3dDef.await())
+                cacheAll(merged)
+                if (merged.isNotEmpty()) {
+                    sections.add(
+                        CatalogSection(
+                            id = "cat_hhpanda_3d",
+                            title = "🐼 HHPanda — Hoạt Hình 3D Tu Tiên Mới Cập Nhật",
+                            subtitle = "Nguồn HHPanda 3D kết hợp luồng HLS mượt + AI Sub tự canh chuẩn",
+                            movies = merged
+                        )
+                    )
+                }
+            }
+
             else -> {
                 val matchingHits = blockbusters.filter { it.country == selectedCountry }
                 if (matchingHits.isNotEmpty()) {

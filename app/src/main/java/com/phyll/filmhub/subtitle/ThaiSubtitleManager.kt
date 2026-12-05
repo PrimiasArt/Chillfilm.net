@@ -206,6 +206,56 @@ class ThaiSubtitleManager(
     private fun hasAiAccess(geminiApiKey: String): Boolean =
         geminiApiKey.isNotBlank() || CloudSyncClient.localGroqApiKey.length >= 15 || CloudSyncClient.canUseServerAi()
 
+    @Volatile
+    private var userDisabledSubtitles: Boolean = false
+
+    /**
+     * Immediately stops all active AI translation / rolling audio jobs when user turns OFF subtitles,
+     * ensuring AI mode NEVER turns itself back on until the user explicitly re-enables subtitles.
+     */
+    fun setSubtitlesEnabled(
+        enabled: Boolean,
+        movie: MovieItem? = activeMovieRef,
+        episode: Episode? = activeEpisodeRef,
+        config: SubtitleStyleConfig? = null,
+        geminiApiKey: String = ""
+    ) {
+        userDisabledSubtitles = !enabled
+        if (!enabled) {
+            preFlightJob?.cancel()
+            translationJob?.cancel()
+            secondaryTranslationJob?.cancel()
+            rollingAudioJob?.cancel()
+            autoSyncJob?.cancel()
+            isTranslatingFlag = false
+            _isAutoSyncing.value = false
+            _activeTranslatingRange.value = null
+            _preFlightState.value = PreFlightSubtitleState(isPreparing = false)
+            currentBadge = "Sub: Đang tắt"
+            _renderState.value = ActiveSubtitleRenderState(
+                primaryThaiText = null,
+                secondaryText = null,
+                statusBadge = currentBadge,
+                isTranslating = false,
+                totalCuesLoaded = primaryThaiCues.size
+            )
+            if (config != null) {
+                refreshOverlayAt(currentPositionMs, config.copy(subtitlesEnabled = false))
+            }
+        } else if (movie != null && episode != null && config != null && primaryThaiCues.isEmpty()) {
+            prepareForMovieBeforePlay(
+                movie = movie,
+                episode = episode,
+                config = config.copy(subtitlesEnabled = true),
+                geminiApiKey = geminiApiKey,
+                startPositionMs = currentPositionMs,
+                onReadyToPlay = {}
+            )
+        } else if (config != null) {
+            refreshOverlayAt(currentPositionMs, config.copy(subtitlesEnabled = true))
+        }
+    }
+
     private var preFlightJob: Job? = null
     private var translationJob: Job? = null
     private var liveCueJob: Job? = null
@@ -268,6 +318,14 @@ class ThaiSubtitleManager(
         val targetLang = config.resolvedPrimaryLanguage()
         activePrimaryLangCode = targetLang.code
         activeSecondaryLangCode = config.resolvedSecondaryLangCode()
+        userDisabledSubtitles = !config.subtitlesEnabled
+        if (!config.subtitlesEnabled) {
+            _preFlightState.value = PreFlightSubtitleState(isPreparing = false)
+            currentBadge = "Sub: Đang tắt"
+            refreshOverlayAt(startPositionMs.coerceAtLeast(0L), config)
+            onReadyToPlay()
+            return
+        }
         val searchDisplay = movie.originalTitle.ifBlank { movie.title }
 
         preFlightJob = scope.launch {

@@ -1,4 +1,4 @@
-import { applyGlossaryTermsToText, translateGoogleFreeServerSide } from './groq.js';
+import { applyGlossaryTermsToText, mapConcatAudioMsToVideoMs, translateGoogleFreeServerSide } from './groq.js';
 
 const LANGUAGE_INSTRUCTIONS = {
   vi: 'natural cinema-quality Vietnamese (Tiếng Việt, Latin script with Vietnamese diacritics — NEVER output Chinese/Hanzi, Japanese, or Korean)',
@@ -975,6 +975,7 @@ export async function transcribeAudioChunkServerSide({
   mimeType,
   chunkStartOffsetMs,
   chunkDurationMs,
+  segmentTimeline = null,
   targetLang,
   apiKey,
   preferredModel,
@@ -984,7 +985,7 @@ export async function transcribeAudioChunkServerSide({
   movieContext = null,
   previousLines = [],
 }) {
-  const durMs = Math.max(4000, Number(chunkDurationMs || 60000));
+  const durMs = Math.max(4000, Number(chunkDurationMs || 36000));
   const durationSecNum = durMs / 1000;
   const durationSec = durationSecNum.toFixed(1);
   const langInstruction = resolveLangInstruction(targetLang);
@@ -1063,10 +1064,12 @@ export async function transcribeAudioChunkServerSide({
       if (sSec > durationSecNum + 4) continue;
       const relStart = Math.max(0, Math.min(maxRelMs, Math.round(sSec * 1000)));
       const relEnd = Math.max(relStart + 500, Math.min(maxRelMs + 2000, Math.round(eSec * 1000)));
+      const startMs = mapConcatAudioMsToVideoMs(relStart, segmentTimeline, baseOffset);
+      const endMs = Math.max(startMs + 500, mapConcatAudioMsToVideoMs(relEnd, segmentTimeline, baseOffset));
       cues.push({
         id: i + 1,
-        startMs: baseOffset + relStart,
-        endMs: baseOffset + relEnd,
+        startMs,
+        endMs,
         text,
       });
     }

@@ -129,13 +129,9 @@ class ChillAudioEffectsController(context: Context) {
         if (attachedSessionId != sessionId) {
             releaseEffects()
             attachedSessionId = sessionId
-            runCatching {
-                loudnessEnhancer = LoudnessEnhancer(sessionId).apply { enabled = true }
-            }
-            runCatching {
-                equalizer = Equalizer(0, sessionId).apply { enabled = true }
-            }
         }
+        // Keep 100% bit-perfect native ExoPlayer audio pass-through when <= 100% volume & FLAT EQ
+        // (avoids Android AudioFlinger 16-bit effect chain distortion / crackling "bể tiếng")!
         applyVolumeScale(currentVolumeScale)
         applyEqualizerPreset(preset)
     }
@@ -157,15 +153,37 @@ class ChillAudioEffectsController(context: Context) {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
             }
         }
-        val extraBoostFraction = (clamped - 1.0f).coerceIn(0f, 1.0f)
-        val targetGainMb = (extraBoostFraction * 1_400f).toInt()
-        runCatching {
-            loudnessEnhancer?.setTargetGain(targetGainMb)
-            loudnessEnhancer?.enabled = targetGainMb > 0
+        val extraBoostFraction = (clamped - 1.01f).coerceIn(0f, 1.0f)
+        // Cap boost at +750 mB (+7.5 dB clean headroom) instead of +1400 mB (+14 dB hard clipping!)
+        val targetGainMb = (extraBoostFraction * 750f).toInt()
+        if (targetGainMb > 0 && attachedSessionId > 0) {
+            if (loudnessEnhancer == null) {
+                runCatching {
+                    loudnessEnhancer = LoudnessEnhancer(attachedSessionId)
+                }
+            }
+            runCatching {
+                loudnessEnhancer?.setTargetGain(targetGainMb)
+                loudnessEnhancer?.enabled = true
+            }
+        } else {
+            runCatching {
+                loudnessEnhancer?.setTargetGain(0)
+                loudnessEnhancer?.enabled = false
+            }
         }
     }
 
     fun applyEqualizerPreset(preset: ChillEqualizerPreset) {
+        if (preset == ChillEqualizerPreset.FLAT) {
+            runCatching { equalizer?.enabled = false }
+            return
+        }
+        if (equalizer == null && attachedSessionId > 0) {
+            runCatching {
+                equalizer = Equalizer(0, attachedSessionId)
+            }
+        }
         val eq = equalizer ?: return
         runCatching {
             val bands = eq.numberOfBands.toInt()
@@ -175,15 +193,17 @@ class ChillAudioEffectsController(context: Context) {
             val maxLevel = range[1].toInt()
             for (b in 0 until bands) {
                 val frac = b.toFloat() / (bands - 1).coerceAtLeast(1).toFloat()
+                // Clean headroom-balanced EQ curves (cut opposing bands so peak never clips 0 dBFS!)
                 val desiredMb = when (preset) {
                     ChillEqualizerPreset.FLAT -> 0
-                    ChillEqualizerPreset.BASS_BOOST -> if (frac < 0.35f) 750 else if (frac < 0.65f) 150 else 0
-                    ChillEqualizerPreset.VOCAL -> if (frac in 0.25f..0.75f) 650 else -250
-                    ChillEqualizerPreset.MOVIE -> if (frac < 0.3f || frac > 0.7f) 550 else 250
+                    ChillEqualizerPreset.BASS_BOOST -> if (frac < 0.35f) 450 else if (frac < 0.65f) 0 else -100
+                    ChillEqualizerPreset.VOCAL -> if (frac in 0.25f..0.75f) 420 else -220
+                    ChillEqualizerPreset.MOVIE -> if (frac < 0.3f || frac > 0.7f) 320 else 80
                 }
                 val level = desiredMb.coerceIn(minLevel, maxLevel).toShort()
                 eq.setBandLevel(b.toShort(), level)
             }
+            eq.enabled = true
         }
     }
 

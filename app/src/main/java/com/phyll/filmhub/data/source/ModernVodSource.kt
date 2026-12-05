@@ -169,6 +169,8 @@ class ModernVodSource(
                 CountryCategory.USA -> "$BASE_API/v1/api/quoc-gia/au-my?page=1&$sort&limit=$limit"
                 CountryCategory.UK -> "$BASE_API/v1/api/quoc-gia/anh?page=1&$sort&limit=$limit"
                 CountryCategory.JAPAN -> "$BASE_API/v1/api/quoc-gia/nhat-ban?page=1&$sort&limit=$limit"
+                CountryCategory.SHORT -> "$BASE_API/v1/api/the-loai/phim-ngan?page=1&$sort&limit=$limit"
+                CountryCategory.HHPANDA -> "$BASE_API/v1/api/danh-sach/hoat-hinh?page=1&$sort&limit=$limit"
                 CountryCategory.GLOBAL -> "$BASE_API/v1/api/danh-sach/phim-le?page=1&$sort&limit=$limit"
                 CountryCategory.LIVE_TV -> "$BASE_API/v1/api/danh-sach/phim-bo?page=1&$sort&limit=$limit"
                 CountryCategory.ALL, CountryCategory.YOUTUBE -> "$BASE_API/danh-sach/phim-moi-cap-nhat-v3?page=1"

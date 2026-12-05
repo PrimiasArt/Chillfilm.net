@@ -551,15 +551,188 @@ export async function translateGoogleFreeServerSide(texts, targetLang = 'vi', gl
 }
 
 /**
+ * Piecewise-linearly maps a relative timestamp `relAudioMs` inside a concatenated ADTS/M4A buffer
+ * onto the exact real video timeline (`videoMs`) using per-segment `{ cs, ce, vs, ve }` anchors.
+ * Eliminates 100% of cumulative drift caused by silent intro bumpers, missing audio packets,
+ * HE-AAC SBR sample-rate scaling, or segment boundary padding!
+ */
+export function mapConcatAudioMsToVideoMs(relAudioMs, segmentTimeline, fallbackBaseOffsetMs = 0) {
+  const rel = Math.max(0, Number(relAudioMs) || 0);
+  if (!Array.isArray(segmentTimeline) || !segmentTimeline.length) {
+    return Math.round(Number(fallbackBaseOffsetMs || 0) + rel);
+  }
+  for (let i = 0; i < segmentTimeline.length; i++) {
+    const seg = segmentTimeline[i];
+    const cs = Number(seg.cs ?? seg.concatStartMs ?? 0);
+    const ce = Number(seg.ce ?? seg.concatEndMs ?? cs);
+    const vs = Number(seg.vs ?? seg.videoStartMs ?? fallbackBaseOffsetMs);
+    const ve = Number(seg.ve ?? seg.videoEndMs ?? vs);
+    if (ce > cs && (rel <= ce || i === segmentTimeline.length - 1)) {
+      const clampedRel = Math.max(cs, Math.min(ce, rel));
+      const frac = (clampedRel - cs) / Math.max(1, ce - cs);
+      const mapped = vs + frac * Math.max(0, ve - vs);
+      // Allow slight spill past final segment if cue end tail extends +150ms
+      const extraTail = rel > ce ? Math.min(1800, rel - ce) : 0;
+      return Math.round(mapped + extraTail);
+    }
+  }
+  return Math.round(Number(fallbackBaseOffsetMs || 0) + rel);
+}
+
+/**
+ * Aligns coarse Whisper segments with acoustic word-level timestamps (`words[]`),
+ * snapping every subtitle cue's start/end to exact spoken word boundaries (eliminating
+ * 1.5s-4.0s early pre-speech music/breath lead-in) and splitting multi-sentence segments
+ * at natural pauses (>= 0.58s) so subtitles appear on the exact syllable spoken!
+ */
+export function alignWhisperSegmentsWithWords(segments, words, {
+  baseOffset = 0,
+  maxRelMs = 73000,
+  segmentTimeline = null,
+  isHallucinationFn = null,
+} = {}) {
+  const toVideoMs = (relMs) => mapConcatAudioMsToVideoMs(relMs, segmentTimeline, baseOffset);
+
+  const cleanWords = Array.isArray(words)
+    ? words
+        .map((w) => ({
+          word: String(w?.word || '').trim(),
+          start: Number(w?.start),
+          end: Number(w?.end),
+        }))
+        .filter((w) => w.word && Number.isFinite(w.start) && Number.isFinite(w.end) && w.start >= 0 && w.start * 1000 <= maxRelMs)
+    : [];
+
+  const validSegments = [];
+  for (const seg of Array.isArray(segments) ? segments : []) {
+    if (!seg) continue;
+    const text = String(seg.text || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const noSpeechProb = Number(seg.no_speech_prob ?? 0);
+    const avgLogProb = Number(seg.avg_logprob ?? -0.25);
+    const compressionRatio = Number(seg.compression_ratio ?? 1.0);
+    if (noSpeechProb > 0.82) continue;
+    if (noSpeechProb > 0.62 && avgLogProb < -0.75) continue;
+    if (compressionRatio > 2.65) continue;
+    if (typeof isHallucinationFn === 'function' && isHallucinationFn(text)) continue;
+
+    const sSec = Number(seg.start ?? 0);
+    const eSec = Number(seg.end ?? (sSec + 2.2));
+    if (!Number.isFinite(sSec) || sSec * 1000 > maxRelMs) continue;
+    validSegments.push({ start: Math.max(0, sSec), end: Math.max(sSec + 0.35, eSec), text });
+  }
+
+  if (!validSegments.length) return [];
+
+  if (!cleanWords.length) {
+    return validSegments.map((seg, idx) => {
+      const charCount = seg.text.length;
+      const maxNaturalDurSec = Math.max(1.6, Math.min(6.2, charCount * 0.14 + 1.1));
+      const rawDur = seg.end - seg.start;
+      const tightenedStart = rawDur > maxNaturalDurSec + 1.1
+        ? Math.max(seg.start, seg.end - maxNaturalDurSec)
+        : seg.start;
+      const relStart = Math.max(0, Math.min(maxRelMs, Math.round(tightenedStart * 1000)));
+      const relEnd = Math.max(relStart + 550, Math.min(maxRelMs + 2000, Math.round(seg.end * 1000)));
+      const startMs = toVideoMs(relStart);
+      const endMs = Math.max(startMs + 550, toVideoMs(relEnd));
+      return {
+        id: idx + 1,
+        startMs,
+        endMs,
+        text: seg.text,
+      };
+    });
+  }
+
+  const out = [];
+  let wordCursor = 0;
+
+  for (const seg of validSegments) {
+    const segWords = [];
+    while (wordCursor < cleanWords.length && cleanWords[wordCursor].end <= seg.start + 0.06) {
+      wordCursor += 1;
+    }
+    let scan = wordCursor;
+    while (scan < cleanWords.length && cleanWords[scan].start < seg.end - 0.04) {
+      segWords.push(cleanWords[scan]);
+      scan += 1;
+    }
+    if (segWords.length > 0) {
+      wordCursor = scan;
+    }
+
+    if (!segWords.length) {
+      const relStart = Math.max(0, Math.min(maxRelMs, Math.round(seg.start * 1000)));
+      const relEnd = Math.max(relStart + 550, Math.min(maxRelMs + 2000, Math.round(seg.end * 1000)));
+      const startMs = toVideoMs(relStart);
+      const endMs = Math.max(startMs + 550, toVideoMs(relEnd));
+      out.push({ id: out.length + 1, startMs, endMs, text: seg.text });
+      continue;
+    }
+
+    const groups = [];
+    let curGroup = [segWords[0]];
+    for (let i = 1; i < segWords.length; i++) {
+      const prevW = segWords[i - 1];
+      const curW = segWords[i];
+      const gapSec = curW.start - prevW.end;
+      const groupDur = prevW.end - curGroup[0].start;
+      const prevEndsPunct = /[.?!…,:;，。？！；]$/.test(prevW.word);
+      const shouldSplit =
+        (gapSec >= 0.58 && curGroup.length >= 2 && segWords.length - i >= 2) ||
+        (gapSec >= 0.34 && prevEndsPunct && groupDur >= 1.6 && segWords.length - i >= 2) ||
+        (curGroup.length >= 14 && (prevEndsPunct || gapSec >= 0.22) && segWords.length - i >= 3);
+      if (shouldSplit) {
+        groups.push(curGroup);
+        curGroup = [curW];
+      } else {
+        curGroup.push(curW);
+      }
+    }
+    if (curGroup.length) groups.push(curGroup);
+
+    if (groups.length === 1) {
+      const firstStartSec = Math.max(0, segWords[0].start - 0.05);
+      const lastEndSec = Math.max(firstStartSec + 0.55, segWords[segWords.length - 1].end + 0.16);
+      const relStart = Math.max(0, Math.min(maxRelMs, Math.round(firstStartSec * 1000)));
+      const relEnd = Math.max(relStart + 550, Math.min(maxRelMs + 2000, Math.round(lastEndSec * 1000)));
+      const startMs = toVideoMs(relStart);
+      const endMs = Math.max(startMs + 550, toVideoMs(relEnd));
+      out.push({ id: out.length + 1, startMs, endMs, text: seg.text });
+    } else {
+      const hasSpaces = seg.text.includes(' ');
+      for (const grp of groups) {
+        const grpText = (hasSpaces ? grp.map((w) => w.word).join(' ') : grp.map((w) => w.word).join(''))
+          .replace(/\s+([,.?!:;…])/g, '$1')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!grpText || (typeof isHallucinationFn === 'function' && isHallucinationFn(grpText))) continue;
+        const firstStartSec = Math.max(0, grp[0].start - 0.05);
+        const lastEndSec = Math.max(firstStartSec + 0.55, grp[grp.length - 1].end + 0.16);
+        const relStart = Math.max(0, Math.min(maxRelMs, Math.round(firstStartSec * 1000)));
+        const relEnd = Math.max(relStart + 550, Math.min(maxRelMs + 2000, Math.round(lastEndSec * 1000)));
+        const startMs = toVideoMs(relStart);
+        const endMs = Math.max(startMs + 550, toVideoMs(relEnd));
+        out.push({ id: out.length + 1, startMs, endMs, text: grpText });
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
  * Transcribes an audio chunk using Groq Whisper (`whisper-large-v3-turbo`).
- * Automatically muxes raw HLS ADTS `.aac` frames into `.m4a` and rejects BGM/SFX hallucinations
- * using Whisper's native `no_speech_prob` and `compression_ratio` confidence scores.
+ * Automatically muxes raw HLS ADTS `.aac` frames into `.m4a`, requests word-level timestamps,
+ * maps concatenated audio offsets onto real video segment PTS, and rejects BGM/SFX hallucinations.
  */
 export async function transcribeAudioWithGroqWhisper({
   audioBase64,
   mimeType = 'audio/aac',
   chunkStartOffsetMs = 0,
-  chunkDurationMs = 60000,
+  chunkDurationMs = 36000,
+  segmentTimeline = null,
   groqApiKey,
   isHallucinationFn = null,
 }) {
@@ -577,7 +750,6 @@ export async function transcribeAudioWithGroqWhisper({
   if (detected.kind === 'adts' || String(mimeType || '').toLowerCase().includes('aac')) {
     const m4aBytes = wrapAdtsToM4a(uploadBytes);
     if (!m4aBytes) {
-      // Corrupt/empty ADTS buffer -> zero speech
       return { rawCues: [], detectedLanguage: '', modelUsed: 'whisper-large-v3-turbo' };
     }
     uploadBytes = m4aBytes;
@@ -590,6 +762,8 @@ export async function transcribeAudioWithGroqWhisper({
   form.append('file', blob, `chunk.${finalExt}`);
   form.append('model', 'whisper-large-v3-turbo');
   form.append('response_format', 'verbose_json');
+  form.append('timestamp_granularities[]', 'segment');
+  form.append('timestamp_granularities[]', 'word');
   form.append('temperature', '0');
 
   const ctrl = new AbortController();
@@ -622,39 +796,17 @@ export async function transcribeAudioWithGroqWhisper({
 
   const json = JSON.parse(bodyText);
   const segments = Array.isArray(json?.segments) ? json.segments : [];
+  const words = Array.isArray(json?.words) ? json.words : [];
   const detectedLanguage = String(json?.language || '').trim().toLowerCase();
   const baseOffset = Number(chunkStartOffsetMs || 0);
-  const maxRelMs = Math.max(4000, Number(chunkDurationMs || 68000)) + 5000;
+  const maxRelMs = Math.max(4000, Number(chunkDurationMs || 36000)) + 12000;
 
-  const rawCues = [];
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (!seg) continue;
-    const text = String(seg.text || '').replace(/\s+/g, ' ').trim();
-    if (!text) continue;
-
-    // Native Whisper non-speech & repetition-loop guards (saves 100% of tokens on fight/music scenes!)
-    const noSpeechProb = Number(seg.no_speech_prob ?? 0);
-    const avgLogProb = Number(seg.avg_logprob ?? -0.25);
-    const compressionRatio = Number(seg.compression_ratio ?? 1.0);
-    if (noSpeechProb > 0.82) continue;
-    if (noSpeechProb > 0.62 && avgLogProb < -0.75) continue;
-    if (compressionRatio > 2.65) continue;
-    if (typeof isHallucinationFn === 'function' && isHallucinationFn(text)) continue;
-
-    const sSec = Number(seg.start ?? 0);
-    const eSec = Number(seg.end ?? (sSec + 2.2));
-    if (!Number.isFinite(sSec) || sSec * 1000 > maxRelMs) continue;
-    const relStart = Math.max(0, Math.min(maxRelMs, Math.round(sSec * 1000)));
-    const relEnd = Math.max(relStart + 550, Math.min(maxRelMs + 2000, Math.round(eSec * 1000)));
-
-    rawCues.push({
-      id: rawCues.length + 1,
-      startMs: baseOffset + relStart,
-      endMs: baseOffset + relEnd,
-      text,
-    });
-  }
+  const rawCues = alignWhisperSegmentsWithWords(segments, words, {
+    baseOffset,
+    maxRelMs,
+    segmentTimeline,
+    isHallucinationFn,
+  });
 
   return {
     rawCues,

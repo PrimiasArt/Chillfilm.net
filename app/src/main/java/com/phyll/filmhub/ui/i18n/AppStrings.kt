@@ -85,6 +85,8 @@ data class AppStrings(
     fun countryName(category: CountryCategory): String = when (lang) {
         AppLanguage.EN -> when (category) {
             CountryCategory.ALL -> "Trending"
+            CountryCategory.SHORT -> "Short Drama"
+            CountryCategory.HHPANDA -> "HHPanda 3D"
             CountryCategory.YOUTUBE -> "YouTube"
             CountryCategory.THAILAND -> "Thai"
             CountryCategory.KOREA -> "Korean"
@@ -98,6 +100,8 @@ data class AppStrings(
         AppLanguage.VI -> category.displayName
         AppLanguage.TH -> when (category) {
             CountryCategory.ALL -> "มาแรง"
+            CountryCategory.SHORT -> "ละครสั้น"
+            CountryCategory.HHPANDA -> "HHPanda 3D"
             CountryCategory.YOUTUBE -> "YouTube"
             CountryCategory.THAILAND -> "หนังไทย"
             CountryCategory.KOREA -> "เกาหลี"
@@ -110,6 +114,8 @@ data class AppStrings(
         }
         AppLanguage.ZH -> when (category) {
             CountryCategory.ALL -> "热门推荐"
+            CountryCategory.SHORT -> "短剧 / 短片"
+            CountryCategory.HHPANDA -> "HHPanda 3D"
             CountryCategory.YOUTUBE -> "YouTube"
             CountryCategory.THAILAND -> "泰剧"
             CountryCategory.KOREA -> "韩剧"
@@ -122,6 +128,8 @@ data class AppStrings(
         }
         AppLanguage.KO -> when (category) {
             CountryCategory.ALL -> "인기 신작"
+            CountryCategory.SHORT -> "숏폼 드라마"
+            CountryCategory.HHPANDA -> "HHPanda 3D"
             CountryCategory.YOUTUBE -> "YouTube"
             CountryCategory.THAILAND -> "태국"
             CountryCategory.KOREA -> "한국"

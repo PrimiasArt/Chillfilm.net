@@ -14,10 +14,13 @@ import {
   cleanLocalizedViTitle,
   fetchArchiveCinema,
   fetchFromDynamicSource,
+  fetchHhPandaList,
   fetchJsonSafe,
   fetchM3uCinemaList,
   fetchNguonCList,
+  fetchPeerTubeCinema,
   fetchPhimApiList,
+  fetchShortDramaAggregate,
   fetchWikimediaCinema,
   getCustomBlockedTerms,
   GLOBAL_COUNTRIES,
@@ -25,8 +28,10 @@ import {
   normalizeImage,
   PHIM_API,
   resolveArchiveDetail,
+  resolveHhPandaDetail,
   resolveMacCmsDetail,
   resolveNguonCDetail,
+  resolvePeerTubeDetail,
   stripHtml,
 } from './sources.js';
 
@@ -70,6 +75,7 @@ const GENRE_MAP_PHIMAPI = {
   historical: { slug: 'co-trang', sqlTerm: 'Historical' },
   documentary: { slug: 'tai-lieu', sqlTerm: 'Documentary' },
   anime: { slug: 'hoat-hinh', sqlTerm: 'Anime' },
+  short: { slug: 'phim-ngan', sqlTerm: 'Short' },
 };
 
 async function verifyStreamAlive(streamUrl, timeoutMs = 2400) {
@@ -183,6 +189,8 @@ export async function handleCatalogFeed(request) {
       anDo,
       chauAu,
       archiveGlobal,
+      shortDramas,
+      hhPandaFeed,
       nguonCRaw,
       dynamicRows,
     ] = await Promise.all([
@@ -199,15 +207,24 @@ export async function handleCatalogFeed(request) {
       fetchPhimApiList(`${PHIM_API}/v1/api/quoc-gia/an-do?page=1&sort_field=modified.time&sort_type=desc&limit=18`, blockedTerms),
       fetchPhimApiList(`${PHIM_API}/v1/api/quoc-gia/phap?page=1&sort_field=modified.time&sort_type=desc&limit=18`, blockedTerms),
       fetchArchiveCinema({ rows: 18, page: 1, blockedTerms }),
+      withSoftTimeout(fetchShortDramaAggregate({ page: 1, blockedTerms }), 4800, []),
+      withSoftTimeout(fetchHhPandaList({ page: 1, blockedTerms, timeoutMs: 4600 }), 4800, []),
       fetchJsonSafe(NGUONC_API, 5000),
       Promise.all(
-        healthyDynamicSources.slice(0, 12).map(async (src) => {
-          // Prefer instant pre-crawled Neon Postgres rows (<30ms); live-fetch fallback only on first boot!
+        healthyDynamicSources.slice(0, 14).map(async (src) => {
           const cachedFromDb = filterSafeMovies(crawled.bySourceId.get(src.id) || [], blockedTerms);
           const movies = cachedFromDb.length >= 6
             ? cachedFromDb
             : await fetchFromDynamicSource(src, { page: 1, blockedTerms });
-          const icon = src.sourceType === 'M3U_PLAYLIST' ? '📡' : src.sourceType === 'WIKIMEDIA_CINEMA' ? '🏛' : '🌐';
+          const icon = src.sourceType === 'M3U_PLAYLIST'
+            ? '📡'
+            : src.sourceType === 'HHPANDA_HTML'
+              ? '🐼'
+              : src.sourceType === 'PEERTUBE_JSON'
+                ? '🎞'
+                : src.sourceType === 'WIKIMEDIA_CINEMA'
+                  ? '🏛'
+                  : '🌐';
           return {
             id: `src_${src.id}`,
             sourceId: src.id,
@@ -267,6 +284,12 @@ export async function handleCatalogFeed(request) {
 
     const rows = [
       { id: 'hot', isTopTen: true, movies: rankedTrending.slice(0, 20) },
+      ...(shortDramas.length >= 4
+        ? [{ id: 'short', customTitle: '📱 Phim Ngắn & Short Drama', isTopTen: false, movies: shortDramas.slice(0, 22) }]
+        : []),
+      ...(hhPandaFeed.length >= 4
+        ? [{ id: 'hhpanda', customTitle: '🐼 HHPanda Hoạt Hình 3D 4K', isTopTen: false, movies: hhPandaFeed.slice(0, 20) }]
+        : []),
       ...(safeFreshCrawled.length >= 6
         ? [{ id: 'crawled', customTitle: '🤖 Auto-Crawled Global Releases', isTopTen: false, movies: safeFreshCrawled.slice(0, 20) }]
         : []),
@@ -450,6 +473,22 @@ export async function handleCatalogBrowse(request) {
       if (!items.length) {
         items = await fetchPhimApiList(`${PHIM_API}/danh-sach/phim-moi-cap-nhat-v3?page=${page}`, blockedTerms);
       }
+    } else if (category === 'short' || category === 'phim-ngan') {
+      items = await fetchShortDramaAggregate({ page, blockedTerms });
+    } else if (category === 'hhpanda') {
+      const [liveHh, dbHh] = await Promise.all([
+        fetchHhPandaList({ page, blockedTerms }),
+        searchCrawledCatalog({ sourceId: 'builtin_hhpanda', page, limit: 24, blockedTerms }).catch(() => []),
+      ]);
+      const seenHh = new Set();
+      items = [];
+      for (const m of [...liveHh, ...dbHh]) {
+        if (!m?.slug || seenHh.has(m.slug)) continue;
+        seenHh.add(m.slug);
+        items.push(m);
+      }
+    } else if (category === 'peertube') {
+      items = await fetchPeerTubeCinema({ page, blockedTerms });
     } else if (category === 'archive') {
       items = await fetchArchiveCinema({ country, page, rows: 24, blockedTerms });
     } else if (category === 'wikimedia') {
@@ -780,6 +819,12 @@ async function autoResolveBySlugFallback(slug, blockedTerms) {
       } else if (r.source === 'nguonc') {
         const det = await resolveNguonCDetail(slug, { sourceId: r.source_id || 'builtin_nguonc', blockedTerms });
         if (det) return det;
+      } else if (r.source === 'hhpanda') {
+        const det = await resolveHhPandaDetail(slug, { sourceId: r.source_id || 'builtin_hhpanda', blockedTerms });
+        if (det) return det;
+      } else if (r.source === 'peertube') {
+        const det = await resolvePeerTubeDetail(slug, { sourceId: r.source_id || 'builtin_blender_open', blockedTerms });
+        if (det) return det;
       } else if (r.source === 'archive') {
         const det = await resolveArchiveDetail(slug, blockedTerms);
         if (det) return det;
@@ -832,6 +877,51 @@ export async function handleCatalogDetail(request) {
           'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=1200',
         },
       });
+    }
+
+    if (source === 'peertube') {
+      const detail = await resolvePeerTubeDetail(slug, { sourceId: sourceId || 'builtin_blender_open', blockedTerms });
+      if (!detail) return jsonResponse({ error: 'PeerTube film not found' }, 404);
+      if (detail.blocked) return jsonResponse({ error: 'Content blocked by VN-Safe anti-porn policy' }, 403);
+      return cachedJsonResponse({ ok: true, detail }, 600, 1800);
+    }
+
+    if (source === 'hhpanda') {
+      await seedVerifiedBuiltinSources();
+      const sources = await listDynamicSources({ onlyEnabled: false });
+      const target = sources.find((s) => s.id === sourceId);
+      const detail = await resolveHhPandaDetail(slug, {
+        baseUrl: target?.baseUrl || 'https://hhpanda.st',
+        sourceId: target?.id || sourceId || 'builtin_hhpanda',
+        blockedTerms,
+      });
+      if (!detail) return jsonResponse({ error: 'HHPanda movie not found' }, 404);
+      if (detail.blocked) return jsonResponse({ error: 'Content blocked by VN-Safe anti-porn policy' }, 403);
+      const existingUrls = new Set((detail.servers || []).flatMap((s) => (s.episodes || []).map((e) => e.link_m3u8).filter(Boolean)));
+      const [similar, backupServers] = await Promise.all([
+        withSoftTimeout(findSimilarMovies({ slug, genres: detail.genres || [], countries: detail.countries || [], limit: 10, blockedTerms }), 1200, []),
+        withSoftTimeout(
+          fetchCrossSourceBackupServers({
+            slug,
+            originTitle: detail.nameOrig || detail.origin_name,
+            viTitle: detail.nameVi || detail.name,
+            year: detail.year,
+            excludeSource: 'hhpanda',
+            existingStreamUrls: existingUrls,
+            blockedTerms,
+          }),
+          1600,
+          []
+        ),
+      ]);
+      return cachedJsonResponse({
+        ok: true,
+        detail: {
+          ...detail,
+          servers: [...(detail.servers || []), ...(backupServers || [])],
+          similar,
+        },
+      }, 300, 1800);
     }
 
     if (source === 'nguonc') {

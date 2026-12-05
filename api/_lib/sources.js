@@ -939,13 +939,568 @@ export async function fetchWikimediaCinema({ query = '', limit = 18, blockedTerm
   return filterSafeMovies(mapped, blockedTerms);
 }
 
-/* ==================== 6. FETCH ANY DYNAMIC ADMIN SOURCE ==================== */
+/* ==================== 6. HHPANDA 3D DONGHUA/ANIME, PEERTUBE OPEN SHORTS & SHORT DRAMA AGGREGATOR ==================== */
+export const HHPANDA_DOMAINS = [
+  'https://hhpanda.st',
+  'https://hhpanda.site',
+  'https://hhpanda.io',
+];
+
+async function fetchHtmlSafe(url, { timeoutMs = 6000, referer = '' } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
+      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+    };
+    if (referer) headers.Referer = referer;
+    const res = await fetch(url, { signal: ctrl.signal, headers });
+    if (!res.ok) return '';
+    return await res.text();
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function decodeHtmlEntitiesBasic(str) {
+  return String(str || '')
+    .replace(/&#8211;|&ndash;/g, '–')
+    .replace(/&#8217;|&rsquo;/g, "'")
+    .replace(/&#8220;|&#8221;|&ldquo;|&rdquo;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&#038;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function parseHhPandaCardsFromHtml(html, domainOrigin, { sourceId = 'builtin_hhpanda', sourceName = 'HHPanda 3D 4K' } = {}) {
+  if (!html) return [];
+  const articles = html.match(/<article[\s\S]*?<\/article>/gi) || [];
+  const items = [];
+  const seen = new Set();
+
+  for (const block of articles) {
+    const hrefMatch = block.match(/<a[^>]+href=["']([^"']+)["'][^>]*>/i);
+    if (!hrefMatch) continue;
+    const rawHref = hrefMatch[1].trim();
+    if (/biphim|surga|wp-login|bang-xep-hang|do-kiep|sap-xep|tintuc/i.test(rawHref)) continue;
+
+    let slug = '';
+    try {
+      const u = new URL(rawHref, domainOrigin);
+      if (u.origin !== new URL(domainOrigin).origin) continue;
+      slug = u.pathname.replace(/^\/+|\/+$/g, '').replace(/\.html$/i, '');
+    } catch {
+      continue;
+    }
+    if (!slug || slug.includes('/') || seen.has(slug)) continue;
+    seen.add(slug);
+
+    const titleAttr = block.match(/<a[^>]+title=["']([^"'<>]+)["']/i)?.[1] || '';
+    const h2Title = block.match(/<(?:h2|h3)[^>]*class=["'][^"']*(?:entry-title|title)[^"']*["'][^>]*>([\s\S]*?)<\/(?:h2|h3)>/i)?.[1] || '';
+    const rawVi = decodeHtmlEntitiesBasic(stripHtml(h2Title || titleAttr)).trim();
+    if (!rawVi) continue;
+
+    const origMatch =
+      block.match(/class=["'][^"']*(?:original_title|org-title)[^"']*["'][^>]*>([\s\S]*?)<\//i)?.[1] ||
+      block.match(/org-title>([^<]+)</i)?.[1] ||
+      '';
+    const rawOrig = decodeHtmlEntitiesBasic(stripHtml(origMatch)).trim();
+    const cleanVi = cleanLocalizedViTitle(rawVi, rawOrig) || rawVi;
+
+    const imgDataSrc = block.match(/<img[^>]+data-src=["']([^"']+)["']/i)?.[1] || '';
+    const imgSrc = block.match(/<img[^>]+src=["']([^"']+)["']/i)?.[1] || '';
+    const rawPoster = (imgDataSrc && !imgDataSrc.startsWith('data:')) ? imgDataSrc : imgSrc;
+    const poster = rawPoster && !rawPoster.startsWith('data:') ? normalizeImage(rawPoster, domainOrigin) : '';
+
+    const quality = decodeHtmlEntitiesBasic(stripHtml(block.match(/<span[^>]*class=["']status["'][^>]*>([\s\S]*?)<\/span>/i)?.[1] || '4K FHD')).trim();
+    const epCur = decodeHtmlEntitiesBasic(stripHtml(block.match(/<span[^>]*class=["']episode["'][^>]*>([\s\S]*?)<\/span>/i)?.[1] || '')).trim();
+    const yearMatch = `${rawVi} ${rawOrig} ${poster}`.match(/\b(20\d{2})\b/);
+
+    items.push({
+      slug,
+      source: 'hhpanda',
+      sourceId,
+      sourceName,
+      name: cleanVi,
+      nameVi: cleanVi,
+      nameOrig: rawOrig || cleanVi,
+      nameEn: rawOrig && !RE_VI_DIACRITICS.test(rawOrig) && !RE_HANZI.test(rawOrig) ? rawOrig : '',
+      origin_name: rawOrig || cleanVi,
+      type: /full/i.test(epCur) && !/tập|tap/i.test(epCur) ? 'single' : 'series',
+      year: yearMatch ? yearMatch[1] : '2026',
+      quality: quality || '4K FHD',
+      episode_current: epCur || 'Vietsub',
+      poster,
+      backdrop: poster,
+      genres: ['Hoạt Hình 3D', 'Tiên Hiệp', 'Anime'],
+      countries: ['Trung Quốc'],
+      imdbId: '',
+      tmdbScore: 0,
+      content: `${cleanVi}${rawOrig ? ` (${rawOrig})` : ''} — Hoạt hình 3D / Anime chất lượng cao từ ${sourceName}.`,
+    });
+  }
+  return items;
+}
+
+export async function fetchHhPandaList({
+  baseUrl = 'https://hhpanda.st',
+  sourceId = 'builtin_hhpanda',
+  sourceName = 'HHPanda 3D 4K',
+  query = '',
+  page = 1,
+  blockedTerms = [],
+  timeoutMs = 6000,
+} = {}) {
+  const primaryOrigin = (() => {
+    try { return new URL(baseUrl).origin; } catch { return 'https://hhpanda.st'; }
+  })();
+  const candidates = [primaryOrigin, ...HHPANDA_DOMAINS.filter((d) => d !== primaryOrigin)];
+  const pg = Math.max(1, Number(page) || 1);
+
+  for (const origin of candidates) {
+    let url = origin + '/';
+    if (query && query.trim()) {
+      url = `${origin}/?s=${encodeURIComponent(query.trim())}`;
+    } else if (pg > 1) {
+      url = `${origin}/page/${pg}/`;
+    }
+    const html = await fetchHtmlSafe(url, { timeoutMs, referer: origin + '/' });
+    const parsed = parseHhPandaCardsFromHtml(html, origin, { sourceId, sourceName });
+    if (parsed.length > 0) {
+      return filterSafeMovies(parsed, blockedTerms);
+    }
+  }
+  return [];
+}
+
+export async function resolveHhPandaDetail(slug, {
+  baseUrl = 'https://hhpanda.st',
+  sourceId = 'builtin_hhpanda',
+  blockedTerms = [],
+} = {}) {
+  const cleanSlug = String(slug || '').trim().replace(/^\/+|\/+$/g, '').replace(/\.html$/i, '');
+  if (!cleanSlug) return null;
+
+  const primaryOrigin = (() => {
+    try { return new URL(baseUrl).origin; } catch { return 'https://hhpanda.st'; }
+  })();
+  const origins = [primaryOrigin, ...HHPANDA_DOMAINS.filter((d) => d !== primaryOrigin)];
+
+  let html = '';
+  let activeOrigin = primaryOrigin;
+  for (const origin of origins) {
+    const candidateHtml = await fetchHtmlSafe(`${origin}/${encodeURIComponent(cleanSlug)}`, {
+      timeoutMs: 5500,
+      referer: origin + '/',
+    });
+    if (candidateHtml && (candidateHtml.includes('entry-title') || candidateHtml.includes('halim'))) {
+      html = candidateHtml;
+      activeOrigin = origin;
+      break;
+    }
+  }
+  if (!html) return null;
+
+  const rawTitle = decodeHtmlEntitiesBasic(
+    stripHtml(
+      html.match(/<h1[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
+      html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
+      cleanSlug
+    )
+  ).replace(/^Watch\s+/i, '').replace(/\s+Vietsub.*$/i, '').trim();
+
+  const rawOrig = decodeHtmlEntitiesBasic(
+    stripHtml(
+      html.match(/<(?:p|h2|span)[^>]*class=["'][^"']*(?:org_title|original_title|org-title)[^"']*["'][^>]*>([\s\S]*?)<\/(?:p|h2|span)>/i)?.[1] || ''
+    )
+  ).trim();
+  const cleanVi = cleanLocalizedViTitle(rawTitle, rawOrig) || rawTitle;
+
+  const ogImage =
+    html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+    html.match(/<img[^>]+class=["'][^"']*(?:film-poster|movie-thumb|wp-post-image)[^"']*["'][^>]+(?:data-src|src)=["']([^"']+)["']/i)?.[1] ||
+    '';
+  const poster = ogImage && !ogImage.startsWith('data:') ? normalizeImage(ogImage, activeOrigin) : '';
+
+  const descRaw =
+    html.match(/<article[^>]*class=["'][^"']*item-content[^"']*["'][^>]*>([\s\S]*?)<\/article>/i)?.[1] ||
+    html.match(/<div[^>]*class=["'][^"']*entry-content[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] ||
+    html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+    '';
+  const content = decodeHtmlEntitiesBasic(stripHtml(descRaw)).slice(0, 500);
+
+  const checkObj = { slug: cleanSlug, name: cleanVi, origin_name: rawOrig || cleanVi, content };
+  if (isBlockedContent(checkObj, blockedTerms)) return { blocked: true };
+
+  // Find watch page link to harvest full episode list & HHPanda AJAX embed fallback
+  const watchHref = html.match(/href=["']([^"']*\/watch-[^"']+\.html)["']/i)?.[1] || '';
+  let watchHtml = html;
+  if (watchHref) {
+    const fullWatchUrl = watchHref.startsWith('http') ? watchHref : `${activeOrigin}${watchHref.startsWith('/') ? '' : '/'}${watchHref}`;
+    const fetchedWatch = await fetchHtmlSafe(fullWatchUrl, { timeoutMs: 5000, referer: `${activeOrigin}/${cleanSlug}` });
+    if (fetchedWatch) watchHtml = fetchedWatch;
+  }
+
+  // Parse episode anchors on HHPanda watch page
+  const epAnchors = [...watchHtml.matchAll(/<a[^>]+href=["']([^"']*\/watch-[^"']+\.html)["'][^>]*>([\s\S]{0,240}?)<\/a>/gi)];
+  const hhEpisodes = [];
+  const seenEpSlugs = new Set();
+  let postId = watchHtml.match(/data-post-id=["'](\d+)["']/i)?.[1] || watchHtml.match(/"post_id"\s*:\s*(\d+)/i)?.[1] || '';
+
+  for (const m of epAnchors) {
+    const epHref = m[1];
+    const inner = m[2];
+    const epSlug =
+      m[0].match(/data-ep=["']([^"']+)["']/i)?.[1] ||
+      inner.match(/data-episode-slug=["']([^"']+)["']/i)?.[1] ||
+      epHref.match(/\/([^/]+?)(?:-sv\d+)?\.html$/i)?.[1] ||
+      '';
+    if (!epSlug || seenEpSlugs.has(epSlug)) continue;
+    seenEpSlugs.add(epSlug);
+    if (!postId) {
+      postId = m[0].match(/data-post-id=["'](\d+)["']/i)?.[1] || inner.match(/data-post-id=["'](\d+)["']/i)?.[1] || '';
+    }
+    const label = decodeHtmlEntitiesBasic(stripHtml(inner)).trim() || epSlug;
+    const fullEpUrl = epHref.startsWith('http') ? epHref : `${activeOrigin}${epHref.startsWith('/') ? '' : '/'}${epHref}`;
+    hhEpisodes.push({
+      name: label,
+      slug: epSlug,
+      link_m3u8: '',
+      link_embed: fullEpUrl,
+      isEmbed: true,
+    });
+  }
+  // Sort episodes naturally ascending (Tập 1, Tập 2, ...)
+  hhEpisodes.sort((a, b) => {
+    const na = Number(String(a.name).match(/\d+/)?.[0] || 0);
+    const nb = Number(String(b.name).match(/\d+/)?.[0] || 0);
+    return na - nb;
+  });
+
+  // Resolve native .m3u8 HLS servers (KKPhim + NguonC) by slug & title so ExoPlayer, Smart TV, AND Web AI Sub work 100% natively!
+  const stripSeason = (s) => String(s || '').replace(/\s*(?:\(|\[|-)?(?:season|phần|phan|part|tập)\s*\d+.*$/i, '').trim();
+  const origParts = String(rawOrig || '').split('/').map((s) => stripSeason(s)).filter(Boolean);
+  const searchTerms = [...new Set([stripSeason(cleanVi), ...origParts].filter((s) => s && s.length >= 2))];
+
+  const hlsServers = [];
+  const existingM3u8 = new Set();
+
+  // 1) Try KKPhim direct slug first, then search
+  let kkDetail = await fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(cleanSlug)}`, 3600);
+  if (!kkDetail?.episodes?.length && searchTerms.length) {
+    const sr = await fetchJsonSafe(`${PHIM_API}/v1/api/tim-kiem?keyword=${encodeURIComponent(searchTerms[0])}&limit=5`, 3200);
+    const list = sr?.data?.items || sr?.items || [];
+    const norm = (x) => stripSeason(x).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const targetNorms = new Set(searchTerms.map(norm).filter(Boolean));
+    const best = list.find((c) => targetNorms.has(norm(c?.name)) || targetNorms.has(norm(c?.origin_name))) || list[0];
+    if (best?.slug) {
+      kkDetail = await fetchJsonSafe(`${PHIM_API}/phim/${encodeURIComponent(best.slug)}`, 3600);
+    }
+  }
+  if (kkDetail?.movie && !isBlockedContent(kkDetail.movie, blockedTerms) && Array.isArray(kkDetail.episodes)) {
+    for (const s of kkDetail.episodes) {
+      const eps = (s.server_data || []).filter((e) => e?.link_m3u8 && !existingM3u8.has(e.link_m3u8));
+      if (eps.length) {
+        eps.forEach((e) => existingM3u8.add(e.link_m3u8));
+        hlsServers.push({
+          server_name: `🐼 HHPanda HLS • ${s.server_name || 'Vietsub'}`,
+          episodes: eps,
+        });
+      }
+    }
+  }
+
+  // 2) Try NguonC direct slug if still needing HLS backup
+  if (!hlsServers.length) {
+    const ncDet = await resolveNguonCDetail(cleanSlug, { blockedTerms }).catch(() => null);
+    if (ncDet && !ncDet.blocked && Array.isArray(ncDet.servers)) {
+      for (const s of ncDet.servers) {
+        const eps = (s.episodes || []).filter((e) => e?.link_m3u8 && !existingM3u8.has(e.link_m3u8));
+        if (eps.length) {
+          eps.forEach((e) => existingM3u8.add(e.link_m3u8));
+          hlsServers.push({
+            server_name: `🐼 HHPanda Backup • ${s.server_name || 'HLS'}`,
+            episodes: eps,
+          });
+        }
+      }
+    }
+  }
+
+  // 3) Probe HHPanda player.php (`vip4k` / `tiktik`) for the latest episode embed URL if available
+  if (postId && hhEpisodes.length > 0 && activeOrigin.includes('hhpanda.st')) {
+    const firstEp = hhEpisodes[0];
+    const ajaxHtml = await fetchHtmlSafe(
+      `${activeOrigin}/player/player.php?action=dox_ajax_player&post_id=${encodeURIComponent(postId)}&chapter_st=${encodeURIComponent(firstEp.slug)}&sv=1&type=vip4k`,
+      { timeoutMs: 2800, referer: firstEp.link_embed }
+    );
+    const iframeSrc = ajaxHtml.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] || '';
+    if (iframeSrc && iframeSrc.startsWith('http') && !iframeSrc.includes('not-found')) {
+      firstEp.link_embed = iframeSrc;
+    }
+  }
+
+  const embedServers = hhEpisodes.length
+    ? [{ server_name: '🐼 HHPanda Web Player (Embed)', episodes: hhEpisodes }]
+    : [];
+  const allServers = [...hlsServers, ...embedServers];
+
+  return {
+    slug: cleanSlug,
+    source: 'hhpanda',
+    sourceId,
+    name: cleanVi,
+    nameVi: cleanVi,
+    nameOrig: origParts[0] || rawOrig || cleanVi,
+    nameEn: origParts[0] && !RE_VI_DIACRITICS.test(origParts[0]) ? origParts[0] : '',
+    origin_name: rawOrig || cleanVi,
+    year: kkDetail?.movie?.year ? String(kkDetail.movie.year).slice(0, 4) : '2026',
+    quality: '4K FHD',
+    episode_current: hhEpisodes.length ? `Tập ${hhEpisodes.length}` : (hlsServers[0]?.episodes?.length ? `Tập ${hlsServers[0].episodes.length}` : 'Full'),
+    time: '20 phút/tập',
+    content,
+    imdbId: '',
+    tmdbScore: Number(kkDetail?.movie?.tmdb?.vote_average || 0) || 0,
+    genres: ['Hoạt Hình 3D', 'Tiên Hiệp', 'Anime'],
+    countries: ['Trung Quốc'],
+    actors: [],
+    directors: [],
+    trailerUrl: '',
+    type: (allServers[0]?.episodes?.length || 1) > 1 ? 'series' : 'single',
+    poster: poster || (kkDetail?.movie?.poster_url ? normalizeImage(kkDetail.movie.poster_url) : ''),
+    backdrop: (kkDetail?.movie?.thumb_url ? normalizeImage(kkDetail.movie.thumb_url) : '') || poster,
+    servers: allServers,
+  };
+}
+
+export async function fetchPeerTubeCinema({
+  baseUrl = 'https://video.blender.org',
+  sourceId = 'builtin_blender_open',
+  sourceName = 'Blender Open Shorts',
+  query = '',
+  page = 1,
+  onlyShort = false,
+  blockedTerms = [],
+} = {}) {
+  const origin = String(baseUrl || 'https://video.blender.org').replace(/\/+$/, '');
+  const count = 24;
+  const start = Math.max(0, (Math.max(1, Number(page) || 1) - 1) * count);
+  const endpoint = query && query.trim()
+    ? `${origin}/api/v1/search/videos?search=${encodeURIComponent(query.trim())}&start=${start}&count=${count}&sort=-match`
+    : `${origin}/api/v1/videos?start=${start}&count=${count}&sort=-views`;
+
+  const json = await fetchJsonSafe(endpoint, 6000);
+  const data = Array.isArray(json?.data) ? json.data : [];
+  const mapped = data
+    .filter((v) => v && v.uuid && v.name && !v.nsfw && (!onlyShort || (Number(v.duration || 0) >= 30 && Number(v.duration || 0) <= 2400)))
+    .map((v) => {
+      const durSec = Number(v.duration || 0);
+      const mins = Math.max(1, Math.round(durSec / 60));
+      const thumbPath = v.previewPath || v.thumbnailPath || '';
+      const poster = thumbPath ? (thumbPath.startsWith('http') ? thumbPath : `${origin}${thumbPath}`) : '';
+      const year = v.publishedAt ? String(v.publishedAt).slice(0, 4) : '';
+      return {
+        slug: String(v.uuid),
+        source: 'peertube',
+        sourceId,
+        sourceName,
+        name: String(v.name).trim(),
+        nameOrig: String(v.name).trim(),
+        nameEn: String(v.name).trim(),
+        origin_name: String(v.name).trim(),
+        type: 'short',
+        year,
+        quality: 'FHD • Open',
+        time: `${mins}m`,
+        episode_current: durSec <= 2400 ? `Short (${mins}m)` : 'Full',
+        poster,
+        backdrop: poster,
+        genres: ['Short', 'Animation', 'Indie'],
+        countries: ['Global'],
+        imdbId: '',
+        tmdbScore: 0,
+        content: stripHtml(v.truncatedDescription || v.description || '').slice(0, 260),
+      };
+    });
+  return filterSafeMovies(mapped, blockedTerms);
+}
+
+export async function resolvePeerTubeDetail(uuid, {
+  baseUrl = 'https://video.blender.org',
+  sourceId = 'builtin_blender_open',
+  blockedTerms = [],
+} = {}) {
+  const cleanId = String(uuid || '').trim();
+  if (!cleanId) return null;
+  const origin = String(baseUrl || 'https://video.blender.org').replace(/\/+$/, '');
+  const v = await fetchJsonSafe(`${origin}/api/v1/videos/${encodeURIComponent(cleanId)}`, 6000);
+  if (!v || !v.name) return null;
+  if (v.nsfw || isBlockedContent({ slug: cleanId, name: v.name, content: v.description || '' }, blockedTerms)) {
+    return { blocked: true };
+  }
+
+  const hlsPlaylist = (Array.isArray(v.streamingPlaylists) ? v.streamingPlaylists : [])
+    .map((p) => String(p?.playlistUrl || '').trim())
+    .find((u) => u.includes('.m3u8')) || '';
+  const mp4File = (Array.isArray(v.files) ? v.files : [])
+    .sort((a, b) => Number(b?.resolution?.id || 0) - Number(a?.resolution?.id || 0))
+    .map((f) => String(f?.fileUrl || f?.fileDownloadUrl || '').trim())
+    .find((u) => u.startsWith('http')) || '';
+  const streamUrl = hlsPlaylist || mp4File;
+  if (!streamUrl) return null;
+
+  const thumbPath = v.previewPath || v.thumbnailPath || '';
+  const poster = thumbPath ? (thumbPath.startsWith('http') ? thumbPath : `${origin}${thumbPath}`) : '';
+  const durMin = Math.max(1, Math.round(Number(v.duration || 60) / 60));
+
+  return {
+    slug: String(v.uuid || cleanId),
+    source: 'peertube',
+    sourceId,
+    name: String(v.name).trim(),
+    nameOrig: String(v.name).trim(),
+    nameEn: String(v.name).trim(),
+    origin_name: String(v.name).trim(),
+    year: v.publishedAt ? String(v.publishedAt).slice(0, 4) : '',
+    quality: hlsPlaylist ? 'FHD HLS' : 'HD MP4',
+    episode_current: `Short (${durMin}m)`,
+    time: `${durMin} phút`,
+    content: stripHtml(v.description || '').slice(0, 600),
+    imdbId: '',
+    tmdbScore: 0,
+    genres: ['Short', 'Animation', 'Indie'],
+    countries: ['Global'],
+    actors: [],
+    directors: v.account?.displayName ? [String(v.account.displayName)] : [],
+    trailerUrl: '',
+    type: 'single',
+    poster,
+    backdrop: poster,
+    servers: [
+      {
+        server_name: '🎞 Open Cinema Direct',
+        episodes: [{ name: 'Full', slug: 'full', link_m3u8: streamUrl }],
+      },
+    ],
+  };
+}
+
+const SHORT_DRAMA_MACCMS_POOLS = [
+  { id: 'builtin_lzi', name: 'Liangzi Short Drama', baseUrl: 'https://cj.lziapi.com/api.php/provide/vod', typeId: 46 },
+  { id: 'builtin_360zy', name: '360 Short Drama', baseUrl: 'https://360zy.com/api.php/provide/vod', typeId: 46 },
+  { id: 'builtin_suoni', name: 'Suoni Short Drama', baseUrl: 'https://suoniapi.com/api.php/provide/vod', typeId: 54 },
+  { id: 'builtin_rycj', name: 'Ruyi Short Drama', baseUrl: 'https://cj.rycjapi.com/api.php/provide/vod', typeId: 46 },
+  { id: 'builtin_haohua', name: 'Haohua Short Drama', baseUrl: 'https://hhzyapi.com/api.php/provide/vod', typeId: 38 },
+  { id: 'builtin_uku88', name: 'Uku88 Short Drama', baseUrl: 'https://api.ukuapi88.com/api.php/provide/vod', typeId: 32 },
+];
+
+export async function fetchShortDramaAggregate({ page = 1, blockedTerms = [] } = {}) {
+  const pg = Math.max(1, Number(page) || 1);
+  const macPick = SHORT_DRAMA_MACCMS_POOLS.slice(0, 3);
+
+  const [phimNgan, peerShorts, ...macLists] = await Promise.all([
+    fetchPhimApiList(
+      `${PHIM_API}/v1/api/the-loai/phim-ngan?page=${pg}&sort_field=modified.time&sort_type=desc&limit=24`,
+      blockedTerms,
+      { timeoutMs: 4500 }
+    ).catch(() => []),
+    pg <= 3
+      ? fetchPeerTubeCinema({ page: pg, onlyShort: true, blockedTerms }).catch(() => [])
+      : Promise.resolve([]),
+    ...macPick.map(async (pool) => {
+      const json = await fetchJsonSafe(`${pool.baseUrl}?ac=detail&t=${pool.typeId}&pg=${pg}`, 4200);
+      const raw = Array.isArray(json?.list) ? json.list : [];
+      const mapped = [];
+      for (const v of raw) {
+        if (!v || !String(v.vod_play_url || '').includes('.m3u8')) continue;
+        const typeName = String(v.type_name || '');
+        if (typeName.includes('擦边') || isBlockedContent({ slug: String(v.vod_id), name: v.vod_name, category: typeName }, blockedTerms)) {
+          continue;
+        }
+        const name = String(v.vod_name || '').trim();
+        if (!name) continue;
+        mapped.push({
+          slug: String(v.vod_id),
+          source: 'maccms',
+          sourceId: pool.id,
+          sourceName: pool.name,
+          name,
+          nameOrig: name,
+          nameZh: RE_HANZI.test(name) ? name : '',
+          origin_name: String(v.vod_en || name).trim(),
+          type: 'short',
+          year: String(v.vod_year || '2026').slice(0, 4),
+          quality: String(v.vod_remarks || 'Short HD').trim(),
+          episode_current: String(v.vod_remarks || 'Full').trim(),
+          poster: normalizeImage(v.vod_pic || '', pool.baseUrl),
+          backdrop: normalizeImage(v.vod_pic_slide || v.vod_pic || '', pool.baseUrl),
+          genres: ['Short', 'Short Drama'],
+          countries: [String(v.vod_area || 'Châu Á').trim()],
+          imdbId: '',
+          tmdbScore: Number(v.vod_score || 0) || 0,
+          content: stripHtml(v.vod_content || v.vod_blurb || '').slice(0, 240),
+        });
+      }
+      return filterSafeMovies(mapped, blockedTerms);
+    }),
+  ]);
+
+  // Interleave Vietnamese Phim Ngắn, Asian Short Dramas, and Indie Animated Shorts cleanly!
+  const taggedPhimNgan = phimNgan.map((m) => ({
+    ...m,
+    type: 'short',
+    genres: [...new Set(['Short', ...(m.genres || [])])].slice(0, 4),
+  }));
+  const macFlat = macLists.flat();
+  const combined = [];
+  const seen = new Set();
+  const maxLen = Math.max(taggedPhimNgan.length, macFlat.length, peerShorts.length);
+  for (let i = 0; i < maxLen; i++) {
+    for (const candidate of [taggedPhimNgan[i], macFlat[i], peerShorts[i]]) {
+      if (!candidate) continue;
+      const k = `${candidate.source}::${candidate.sourceId || ''}::${candidate.slug}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      combined.push(candidate);
+    }
+  }
+  return combined.slice(0, 42);
+}
+
+/* ==================== 7. FETCH ANY DYNAMIC ADMIN SOURCE ==================== */
 export async function fetchFromDynamicSource(source, { query = '', page = 1, blockedTerms = [] } = {}) {
   if (!source || !source.enabled || !isSafeSourceUrl(source.baseUrl)) return [];
   const base = source.baseUrl.replace(/\/+$/, '');
 
   if (source.sourceType === 'MACCMS_JSON' || source.sourceType === 'MACCMS_V10') {
     return fetchMacCmsSource(source, { query, page, blockedTerms });
+  }
+  if (source.sourceType === 'HHPANDA_HTML') {
+    return fetchHhPandaList({
+      baseUrl: source.baseUrl,
+      sourceId: source.id,
+      sourceName: source.name,
+      query,
+      page,
+      blockedTerms,
+    });
+  }
+  if (source.sourceType === 'PEERTUBE_JSON') {
+    return fetchPeerTubeCinema({
+      baseUrl: source.baseUrl,
+      sourceId: source.id,
+      sourceName: source.name,
+      query,
+      page,
+      blockedTerms,
+    });
   }
   if (source.sourceType === 'NGUONC_JSON') {
     return fetchNguonCList({

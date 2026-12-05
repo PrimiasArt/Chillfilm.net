@@ -107,7 +107,8 @@ class GeminiAudioSubtitleGenerator(
         val actualStartMs: Long,
         val actualEndMs: Long,
         val mimeType: String,
-        val audioBytes: ByteArray
+        val audioBytes: ByteArray,
+        val segmentTimelineJson: JSONArray? = null
     )
 
     data class ChunkSubtitleResult(
@@ -400,6 +401,172 @@ class GeminiAudioSubtitleGenerator(
             return out.toByteArray()
         }
 
+        fun measureAdtsDurationMs(adtsBytes: ByteArray): Long {
+            if (adtsBytes.size < 16) return 0L
+            var totalSamples = 0L
+            var sr = 44100
+            var locked = false
+            var pos = 0
+            val len = adtsBytes.size
+            while (pos + 7 <= len) {
+                if (pos + 10 <= len &&
+                    adtsBytes[pos] == 0x49.toByte() &&
+                    adtsBytes[pos + 1] == 0x44.toByte() &&
+                    adtsBytes[pos + 2] == 0x33.toByte()
+                ) {
+                    val sz = ((adtsBytes[pos + 6].toInt() and 0x7F) shl 21) or
+                        ((adtsBytes[pos + 7].toInt() and 0x7F) shl 14) or
+                        ((adtsBytes[pos + 8].toInt() and 0x7F) shl 7) or
+                        (adtsBytes[pos + 9].toInt() and 0x7F)
+                    pos += 10 + sz
+                    continue
+                }
+                if (adtsBytes[pos] != 0xFF.toByte() || (adtsBytes[pos + 1].toInt() and 0xF6) != 0xF0) {
+                    pos++
+                    continue
+                }
+                val hdrLen = if ((adtsBytes[pos + 1].toInt() and 0x01) != 0) 7 else 9
+                val b2 = adtsBytes[pos + 2].toInt() and 0xFF
+                val b3 = adtsBytes[pos + 3].toInt() and 0xFF
+                val b4 = adtsBytes[pos + 4].toInt() and 0xFF
+                val b5 = adtsBytes[pos + 5].toInt() and 0xFF
+                val b6 = adtsBytes[pos + 6].toInt() and 0xFF
+                val fSf = (b2 ushr 2) and 0x0F
+                val fLen = ((b3 and 0x03) shl 11) or (b4 shl 3) or ((b5 ushr 5) and 0x07)
+                if (fSf >= ADTS_SAMPLE_RATES.size || fLen <= hdrLen || fLen > 8192 || pos + fLen > len) {
+                    pos++
+                    continue
+                }
+                if (!locked) {
+                    sr = ADTS_SAMPLE_RATES[fSf]
+                    locked = true
+                }
+                totalSamples += ((b6 and 0x03) + 1).toLong() * 1024L
+                pos += fLen
+            }
+            return if (totalSamples > 0L) (totalSamples * 1000L) / sr.toLong() else 0L
+        }
+
+        fun mapConcatAudioMsToVideoMs(
+            relAudioMs: Long,
+            segmentTimeline: JSONArray?,
+            fallbackBaseOffsetMs: Long
+        ): Long {
+            val rel = relAudioMs.coerceAtLeast(0L)
+            if (segmentTimeline == null || segmentTimeline.length() == 0) {
+                return fallbackBaseOffsetMs + rel
+            }
+            val n = segmentTimeline.length()
+            for (i in 0 until n) {
+                val seg = segmentTimeline.optJSONObject(i) ?: continue
+                val cs = seg.optLong("cs", 0L)
+                val ce = seg.optLong("ce", cs)
+                val vs = seg.optLong("vs", fallbackBaseOffsetMs)
+                val ve = seg.optLong("ve", vs)
+                if (ce > cs && (rel <= ce || i == n - 1)) {
+                    val clamped = rel.coerceIn(cs, ce)
+                    val frac = (clamped - cs).toDouble() / (ce - cs).coerceAtLeast(1L).toDouble()
+                    val mapped = vs + (frac * (ve - vs).coerceAtLeast(0L).toDouble()).toLong()
+                    val tail = if (rel > ce) (rel - ce).coerceAtMost(1_800L) else 0L
+                    return mapped + tail
+                }
+            }
+            return fallbackBaseOffsetMs + rel
+        }
+
+        private fun readPesPts90k(ts: ByteArray, pesOff: Int, pktEnd: Int): Long? {
+            if (pesOff + 14 > pktEnd) return null
+            val flags = (ts[pesOff + 7].toInt() ushr 6) and 0x03
+            if ((flags and 0x02) == 0) return null
+            val b9 = (ts[pesOff + 9].toLong() and 0x0EL) shl 29
+            val b10 = (ts[pesOff + 10].toLong() and 0xFFL) shl 22
+            val b11 = (ts[pesOff + 11].toLong() and 0xFEL) shl 14
+            val b12 = (ts[pesOff + 12].toLong() and 0xFFL) shl 7
+            val b13 = (ts[pesOff + 13].toLong() and 0xFEL) ushr 1
+            return b9 or b10 or b11 or b12 or b13
+        }
+
+        fun extractElementaryAudioWithLeadFromMpegTs(
+            tsBytes: ByteArray,
+            outStream: ByteArrayOutputStream
+        ): Pair<String, Long> {
+            if (tsBytes.size < 564) return "audio/aac" to 0L
+            var startOffset = -1
+            val maxScan = minOf(131_072, tsBytes.size - 376)
+            for (offset in 0..maxScan) {
+                if (tsBytes[offset] == 0x47.toByte() &&
+                    tsBytes[offset + 188] == 0x47.toByte() &&
+                    tsBytes[offset + 376] == 0x47.toByte()
+                ) {
+                    startOffset = offset
+                    break
+                }
+            }
+            if (startOffset < 0) return "audio/aac" to 0L
+
+            var audioPid = -1
+            var firstAudioPts: Long? = null
+            var firstVideoPts: Long? = null
+            var p = startOffset
+
+            while (p <= tsBytes.size - 188) {
+                if (tsBytes[p] != 0x47.toByte()) {
+                    p++
+                    continue
+                }
+                val b1 = tsBytes[p + 1].toInt() and 0xFF
+                val tei = (b1 and 0x80) != 0
+                if (!tei) {
+                    val pusi = (b1 and 0x40) != 0
+                    val pktPid = ((b1 and 0x1F) shl 8) or (tsBytes[p + 2].toInt() and 0xFF)
+                    val afc = (tsBytes[p + 3].toInt() ushr 4) and 0x03
+
+                    if (afc == 1 || afc == 3) {
+                        var payloadOff = p + 4
+                        if (afc == 3) {
+                            val adaptLen = tsBytes[p + 4].toInt() and 0xFF
+                            payloadOff = p + 5 + adaptLen
+                        }
+                        if (payloadOff < p + 188) {
+                            if (pusi &&
+                                payloadOff + 9 <= p + 188 &&
+                                tsBytes[payloadOff] == 0.toByte() &&
+                                tsBytes[payloadOff + 1] == 0.toByte() &&
+                                tsBytes[payloadOff + 2] == 1.toByte()
+                            ) {
+                                val streamId = tsBytes[payloadOff + 3].toInt() and 0xFF
+                                if (firstVideoPts == null && streamId in 0xE0..0xEF) {
+                                    firstVideoPts = readPesPts90k(tsBytes, payloadOff, p + 188)
+                                } else if (streamId in 0xC0..0xDF) {
+                                    if (audioPid == -1) audioPid = pktPid
+                                    if (pktPid == audioPid) {
+                                        if (firstAudioPts == null) {
+                                            firstAudioPts = readPesPts90k(tsBytes, payloadOff, p + 188)
+                                        }
+                                        val pesHeaderDataLen = tsBytes[payloadOff + 8].toInt() and 0xFF
+                                        val esStart = payloadOff + 9 + pesHeaderDataLen
+                                        if (esStart < p + 188) {
+                                            outStream.write(tsBytes, esStart, (p + 188) - esStart)
+                                        }
+                                    }
+                                }
+                            } else if (audioPid != -1 && pktPid == audioPid) {
+                                outStream.write(tsBytes, payloadOff, (p + 188) - payloadOff)
+                            }
+                        }
+                    }
+                }
+                p += 188
+            }
+
+            val leadMs = if (firstAudioPts != null && firstVideoPts != null) {
+                val diff = (firstAudioPts - firstVideoPts) / 90L
+                if (kotlin.math.abs(diff) <= 3_500L) diff else 0L
+            } else 0L
+
+            return "audio/aac" to leadMs
+        }
+
         /**
          * Pure-Kotlin RFC 4648 Base64 encoder (works identically on Android API 24..35 and JVM unit tests).
          */
@@ -673,6 +840,7 @@ class GeminiAudioSubtitleGenerator(
                 mimeType = audioChunk.mimeType,
                 chunkStartOffsetMs = audioChunk.actualStartMs,
                 chunkDurationMs = (audioChunk.actualEndMs - audioChunk.actualStartMs).coerceAtLeast(5_000L),
+                segmentTimelineJson = audioChunk.segmentTimelineJson,
                 apiKey = cleanKey,
                 modelId = cleanModel,
                 preferTurboFlash = preferTurboFlash,
@@ -750,37 +918,54 @@ class GeminiAudioSubtitleGenerator(
 
                 // Download 8 TS segments concurrently AND demux each segment immediately into ~22 KB pure AAC
                 // inside the worker so 1 MB .ts video buffers are discarded immediately (zero TV Box GC spikes!)
-                val demuxedPieces = ArrayList<Pair<String, ByteArray>>(matching.size)
+                data class SegAudioPiece(val seg: HlsSegment, val mime: String, val bytes: ByteArray, val leadMs: Long)
+                val demuxedPieces = ArrayList<SegAudioPiece>(matching.size)
                 for (batch in matching.chunked(8)) {
                     val downloaded = batch.map { seg ->
                         async(Dispatchers.IO) {
                             val tsBytes = downloadHlsSegmentDecrypted(seg, timeline.headers)
                                 ?: return@async null
                             val segAacOut = ByteArrayOutputStream(32_768)
-                            val mime = extractElementaryAudioFromMpegTs(tsBytes, segAacOut)
+                            val (mime, leadMs) = extractElementaryAudioWithLeadFromMpegTs(tsBytes, segAacOut)
                             val bytes = segAacOut.toByteArray()
-                            if (bytes.isNotEmpty()) Pair(mime, bytes) else null
+                            if (bytes.isNotEmpty()) SegAudioPiece(seg, mime, bytes, leadMs) else null
                         }
                     }.awaitAll()
                     downloaded.filterNotNull().forEach { demuxedPieces.add(it) }
                 }
 
                 if (demuxedPieces.isEmpty()) return@coroutineScope null
-                val totalAacBytes = demuxedPieces.sumOf { it.second.size }
+                val totalAacBytes = demuxedPieces.sumOf { it.bytes.size }
                 if (totalAacBytes <= 0) return@coroutineScope null
 
                 val aacOut = ByteArrayOutputStream(totalAacBytes)
                 var detectedMime = "audio/aac"
-                for ((mime, piece) in demuxedPieces) {
-                    detectedMime = mime
-                    aacOut.write(piece)
+                val segTimelineJson = JSONArray()
+                var concatCursorMs = 0L
+                for (piece in demuxedPieces) {
+                    detectedMime = piece.mime
+                    aacOut.write(piece.bytes)
+                    val adtsDurMs = measureAdtsDurationMs(piece.bytes)
+                    if (adtsDurMs >= 60L) {
+                        val vs = (piece.seg.startMs + piece.leadMs).coerceAtLeast(0L)
+                        val ve = (piece.seg.startMs + piece.seg.durationMs).coerceAtLeast(vs + 80L)
+                        segTimelineJson.put(
+                            JSONObject()
+                                .put("cs", concatCursorMs)
+                                .put("ce", concatCursorMs + adtsDurMs)
+                                .put("vs", vs)
+                                .put("ve", ve)
+                        )
+                        concatCursorMs += adtsDurMs
+                    }
                 }
 
                 ExtractedAudioChunk(
                     actualStartMs = actualStart,
                     actualEndMs = actualEnd,
                     mimeType = detectedMime,
-                    audioBytes = aacOut.toByteArray()
+                    audioBytes = aacOut.toByteArray(),
+                    segmentTimelineJson = segTimelineJson
                 )
             }
 
@@ -850,6 +1035,7 @@ class GeminiAudioSubtitleGenerator(
         mimeType: String,
         chunkStartOffsetMs: Long,
         chunkDurationMs: Long,
+        segmentTimelineJson: JSONArray? = null,
         apiKey: String,
         modelId: String,
         preferTurboFlash: Boolean = false,
@@ -869,7 +1055,8 @@ class GeminiAudioSubtitleGenerator(
                 modelId = modelId,
                 preferTurboFlash = preferTurboFlash,
                 previousLines = previousLines,
-                retrySensitive = retrySensitive
+                retrySensitive = retrySensitive,
+                segmentTimelineJson = segmentTimelineJson
             )
             if (cloudCues != null) {
                 return cloudCues
@@ -888,6 +1075,7 @@ class GeminiAudioSubtitleGenerator(
                     mimeType = mimeType,
                     chunkStartOffsetMs = chunkStartOffsetMs,
                     chunkDurationMs = chunkDurationMs,
+                    segmentTimelineJson = segmentTimelineJson,
                     targetLangCode = targetLangCode,
                     groqApiKey = localGroqKey,
                     geminiApiKey = apiKey,
@@ -1005,7 +1193,7 @@ class GeminiAudioSubtitleGenerator(
                                     .removePrefix("```")
                                     .removeSuffix("```")
                                     .trim()
-                                parseGeminiCueOutput(cleaned, chunkStartOffsetMs, chunkDurationMs)
+                                parseGeminiCueOutput(cleaned, chunkStartOffsetMs, chunkDurationMs, segmentTimelineJson)
                             }
                         }
                     }
@@ -1027,6 +1215,7 @@ class GeminiAudioSubtitleGenerator(
         mimeType: String,
         chunkStartOffsetMs: Long,
         chunkDurationMs: Long,
+        segmentTimelineJson: JSONArray? = null,
         targetLangCode: String,
         groqApiKey: String,
         geminiApiKey: String,
@@ -1043,6 +1232,8 @@ class GeminiAudioSubtitleGenerator(
             .addFormDataPart("file", "chunk.$ext", uploadBytes.toRequestBody(finalMime.toMediaType()))
             .addFormDataPart("model", "whisper-large-v3-turbo")
             .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("timestamp_granularities[]", "segment")
+            .addFormDataPart("timestamp_granularities[]", "word")
             .addFormDataPart("temperature", "0")
             .build()
 
@@ -1053,11 +1244,26 @@ class GeminiAudioSubtitleGenerator(
             .build()
 
         val rawCues = ArrayList<SubtitleCue>()
-        val maxRelMs = chunkDurationMs + 5_000L
+        val maxRelMs = chunkDurationMs + 12_000L
         geminiClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("Groq Whisper HTTP ${resp.code}")
             val root = JSONObject(resp.body?.string().orEmpty())
             val segs = root.optJSONArray("segments") ?: JSONArray()
+            val wordsArr = root.optJSONArray("words")
+            data class WToken(val word: String, val start: Double, val end: Double)
+            val words = ArrayList<WToken>()
+            if (wordsArr != null) {
+                for (k in 0 until wordsArr.length()) {
+                    val wObj = wordsArr.optJSONObject(k) ?: continue
+                    val wTxt = wObj.optString("word").trim()
+                    val ws = wObj.optDouble("start", Double.NaN)
+                    val we = wObj.optDouble("end", Double.NaN)
+                    if (wTxt.isNotEmpty() && !ws.isNaN() && !we.isNaN() && ws >= 0.0) {
+                        words.add(WToken(wTxt, ws, we))
+                    }
+                }
+            }
+            var wCursor = 0
             for (i in 0 until segs.length()) {
                 val s = segs.optJSONObject(i) ?: continue
                 val text = s.optString("text").trim()
@@ -1068,9 +1274,34 @@ class GeminiAudioSubtitleGenerator(
                 if (nsp > 0.82 || (nsp > 0.62 && alp < -0.75) || cr > 2.65) continue
                 val sSec = s.optDouble("start", 0.0)
                 val eSec = s.optDouble("end", sSec + 2.2)
-                val relStart = (sSec * 1000.0).toLong().coerceIn(0L, maxRelMs)
-                val relEnd = (eSec * 1000.0).toLong().coerceIn(relStart + 550L, maxRelMs + 2_000L)
-                rawCues.add(SubtitleCue(rawCues.size + 1, chunkStartOffsetMs + relStart, chunkStartOffsetMs + relEnd, text))
+
+                // Snap segment start/end to exact spoken word onset/offset so BGM lead-in never shifts subtitles early!
+                val segWords = ArrayList<WToken>()
+                while (wCursor < words.size && words[wCursor].end <= sSec + 0.06) wCursor++
+                var scan = wCursor
+                while (scan < words.size && words[scan].start < eSec - 0.04) {
+                    segWords.add(words[scan])
+                    scan++
+                }
+                if (segWords.isNotEmpty()) wCursor = scan
+
+                val snappedStartSec = if (segWords.isNotEmpty()) {
+                    (segWords.first().start - 0.05).coerceAtLeast(0.0)
+                } else {
+                    val maxNat = (text.length * 0.14 + 1.1).coerceIn(1.6, 6.2)
+                    if (eSec - sSec > maxNat + 1.1) (eSec - maxNat).coerceAtLeast(sSec) else sSec
+                }
+                val snappedEndSec = if (segWords.isNotEmpty()) {
+                    (segWords.last().end + 0.16).coerceAtLeast(snappedStartSec + 0.55)
+                } else {
+                    eSec.coerceAtLeast(snappedStartSec + 0.55)
+                }
+
+                val relStart = (snappedStartSec * 1000.0).toLong().coerceIn(0L, maxRelMs)
+                val relEnd = (snappedEndSec * 1000.0).toLong().coerceIn(relStart + 550L, maxRelMs + 2_000L)
+                val vStart = mapConcatAudioMsToVideoMs(relStart, segmentTimelineJson, chunkStartOffsetMs)
+                val vEnd = mapConcatAudioMsToVideoMs(relEnd, segmentTimelineJson, chunkStartOffsetMs).coerceAtLeast(vStart + 550L)
+                rawCues.add(SubtitleCue(rawCues.size + 1, vStart, vEnd, text))
             }
         }
         if (rawCues.isEmpty()) return emptyList()
@@ -1086,7 +1317,8 @@ class GeminiAudioSubtitleGenerator(
     private fun parseGeminiCueOutput(
         cleaned: String,
         chunkStartOffsetMs: Long,
-        chunkDurationMs: Long
+        chunkDurationMs: Long,
+        segmentTimelineJson: JSONArray? = null
     ): List<SubtitleCue> {
         if (cleaned.isBlank() || cleaned.equals("NONE", ignoreCase = true) || cleaned == "[]") {
             return emptyList()
@@ -1107,11 +1339,13 @@ class GeminiAudioSubtitleGenerator(
                 if (sSec != null && text.isNotEmpty()) {
                     val relStartMs = (sSec * 1000.0).toLong().coerceIn(0L, maxRelMs)
                     val relEndMs = ((eSec ?: (sSec + 2.4)) * 1000.0).toLong().coerceIn(relStartMs + 400L, maxRelMs + 2_000L)
+                    val vStart = mapConcatAudioMsToVideoMs(relStartMs, segmentTimelineJson, chunkStartOffsetMs)
+                    val vEnd = mapConcatAudioMsToVideoMs(relEndMs, segmentTimelineJson, chunkStartOffsetMs).coerceAtLeast(vStart + 400L)
                     cues.add(
                         SubtitleCue(
                             id = cues.size + 1,
-                            startMs = chunkStartOffsetMs + relStartMs,
-                            endMs = chunkStartOffsetMs + relEndMs,
+                            startMs = vStart,
+                            endMs = vEnd,
                             text = text
                         )
                     )
@@ -1257,8 +1491,8 @@ class GeminiAudioSubtitleGenerator(
         mediaBody = HlsPlaylistSanitizer.sanitizeMediaPlaylist(mediaBody, mediaPlaylistUrl)
 
         val segments = ArrayList<HlsSegment>(512)
-        var currentTimeMs = 0L
-        var pendingDurationMs = 4_000L
+        var accSec = 0.0
+        var pendingDurSec = 4.0
         var mediaSeq = 0L
         var activeAesKeyUrl: String? = null
         var activeAesIvHex: String? = null
@@ -1282,22 +1516,24 @@ class GeminiAudioSubtitleGenerator(
                     }
                 }
                 line.startsWith("#EXTINF:") -> {
-                    val sec = EXTINF_REGEX.find(line)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 4.0
-                    pendingDurationMs = (sec * 1000.0).toLong().coerceAtLeast(200L)
+                    pendingDurSec = (EXTINF_REGEX.find(line)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 4.0)
+                        .coerceAtLeast(0.2)
                 }
                 !line.startsWith("#") -> {
                     val segUrl = resolveRelativeUrl(mediaPlaylistUrl, line)
+                    val startMs = kotlin.math.round(accSec * 1000.0).toLong()
+                    accSec += pendingDurSec
+                    val endMs = kotlin.math.round(accSec * 1000.0).toLong()
                     segments.add(
                         HlsSegment(
                             sequenceNumber = mediaSeq++,
                             url = segUrl,
-                            startMs = currentTimeMs,
-                            durationMs = pendingDurationMs,
+                            startMs = startMs,
+                            durationMs = (endMs - startMs).coerceAtLeast(100L),
                             aesKeyUrl = activeAesKeyUrl,
                             aesIvHex = activeAesIvHex
                         )
                     )
-                    currentTimeMs += pendingDurationMs
                 }
             }
         }
@@ -1306,7 +1542,7 @@ class GeminiAudioSubtitleGenerator(
         return StreamAudioTimeline.HlsTimeline(
             segments = segments,
             headers = headers,
-            totalDurationMs = currentTimeMs
+            totalDurationMs = kotlin.math.round(accSec * 1000.0).toLong()
         )
     }
 

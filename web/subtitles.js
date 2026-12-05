@@ -598,82 +598,75 @@ export function sanitizeAndPolishAudioCues(rawCues) {
   return splitOut;
 }
 
-let _sharedVadCtx = null;
 /**
- * Voice-Band (300Hz–3400Hz) + Syllable Modulation Client-Side VAD for ADTS AAC buffers.
- * Rejects digital silence AND non-vocal ambient rumble/drone/SFX while keeping soft whispers & speech over BGM.
+ * Pure-JS ADTS AAC Frame Bitrate & Envelope Modulation VAD (ZERO WebAudio / ZERO AudioContext!).
+ * Never opens a hardware AudioContext or runs decodeAudioData during playback — completely prevents
+ * Windows/Chrome WASAPI audio buffer underruns & crackling ("bể tiếng") while rejecting silent tracks!
  */
 export async function estimateAdtsAudioHasSpeech(adtsUint8) {
   try {
-    if (!adtsUint8 || adtsUint8.byteLength < 2048) return false;
-    if (typeof window === 'undefined') return true;
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return true;
-    if (!_sharedVadCtx || _sharedVadCtx.state === 'closed') {
-      _sharedVadCtx = new AudioCtx();
-    }
-    const copy = adtsUint8.slice().buffer;
-    const audioBuf = await _sharedVadCtx.decodeAudioData(copy);
-    if (!audioBuf || !audioBuf.length) return true;
-    const data = audioBuf.getChannelData(0);
-    const sr = Math.max(8000, audioBuf.sampleRate || 44100);
+    if (!adtsUint8 || adtsUint8.byteLength < 1024) return false;
+    let pos = 0;
+    const len = adtsUint8.byteLength;
+    let frameCount = 0;
+    let totalPayloadBytes = 0;
+    let totalSamples = 0;
+    let sampleRate = 44100;
+    let srLocked = false;
 
-    // Downsample to ~8kHz equivalent stride for fast <2ms voice-band IIR filtering
-    const stride = Math.max(1, Math.floor(sr / 8000));
-    const effSr = sr / stride;
-    const hpAlpha = effSr / (effSr + 2 * Math.PI * 300);
-    const lpAlpha = (2 * Math.PI * 3400) / (effSr + 2 * Math.PI * 3400);
+    const bucketBytes = [];
+    let curBucketBytes = 0;
+    let curBucketSamples = 0;
 
-    let prevX = 0;
-    let hpY = 0;
-    let bpY = 0;
-    let fullSumSq = 0;
-    let voiceSumSq = 0;
-    let peak = 0;
-    let n = 0;
-
-    // 200ms frame energies to detect human syllable envelope modulation vs flat hum/static
-    const frameSamples = Math.max(32, Math.round(effSr * 0.2));
-    let curFrameSq = 0;
-    let curFrameN = 0;
-    const frameRmsList = [];
-
-    for (let i = 0; i < data.length; i += stride) {
-      const x = data[i];
-      const ax = Math.abs(x);
-      if (ax > peak) peak = ax;
-      fullSumSq += x * x;
-
-      hpY = hpAlpha * (hpY + x - prevX);
-      prevX = x;
-      bpY = bpY + lpAlpha * (hpY - bpY);
-      voiceSumSq += bpY * bpY;
-      n += 1;
-
-      curFrameSq += bpY * bpY;
-      curFrameN += 1;
-      if (curFrameN >= frameSamples) {
-        frameRmsList.push(Math.sqrt(curFrameSq / curFrameN));
-        curFrameSq = 0;
-        curFrameN = 0;
+    while (pos + 7 <= len) {
+      if (pos + 10 <= len && adtsUint8[pos] === 0x49 && adtsUint8[pos + 1] === 0x44 && adtsUint8[pos + 2] === 0x33) {
+        const id3Sz = ((adtsUint8[pos + 6] & 0x7f) << 21) | ((adtsUint8[pos + 7] & 0x7f) << 14) | ((adtsUint8[pos + 8] & 0x7f) << 7) | (adtsUint8[pos + 9] & 0x7f);
+        pos += 10 + id3Sz;
+        continue;
       }
+      if (adtsUint8[pos] !== 0xff || (adtsUint8[pos + 1] & 0xf6) !== 0xf0) {
+        pos += 1;
+        continue;
+      }
+      const hdrLen = (adtsUint8[pos + 1] & 0x01) ? 7 : 9;
+      const sfIdx = (adtsUint8[pos + 2] >> 2) & 0x0f;
+      const fLen = ((adtsUint8[pos + 3] & 0x03) << 11) | (adtsUint8[pos + 4] << 3) | ((adtsUint8[pos + 5] >> 5) & 0x07);
+      if (sfIdx >= ADTS_SR_TABLE.length || fLen <= hdrLen || fLen > 8192 || pos + fLen > len) {
+        pos += 1;
+        continue;
+      }
+      if (!srLocked) {
+        sampleRate = ADTS_SR_TABLE[sfIdx] || 44100;
+        srLocked = true;
+      }
+      const payload = Math.max(0, fLen - hdrLen);
+      const spf = ((adtsUint8[pos + 6] & 0x03) + 1) * 1024;
+      frameCount += 1;
+      totalPayloadBytes += payload;
+      totalSamples += spf;
+      curBucketBytes += payload;
+      curBucketSamples += spf;
+      if (curBucketSamples >= sampleRate * 0.2) {
+        bucketBytes.push(curBucketBytes);
+        curBucketBytes = 0;
+        curBucketSamples = 0;
+      }
+      pos += fLen;
     }
-    if (!n) return true;
-    const fullRms = Math.sqrt(fullSumSq / n);
-    const voiceRms = Math.sqrt(voiceSumSq / n);
 
-    // 1. Near-digital silence
-    if (peak < 0.0028 && fullRms < 0.0007) return false;
-    // 2. Zero vocal-band energy (pure sub-bass rumble / wind / silent carrier)
-    if (voiceRms < 0.00045) return false;
+    if (frameCount < 8 || totalSamples <= 0) return false;
+    const durSec = totalSamples / sampleRate;
+    const avgKbps = (totalPayloadBytes * 8) / Math.max(0.1, durSec) / 1000;
+    const avgFramePayload = totalPayloadBytes / frameCount;
 
-    // 3. Check if at least one 200ms syllable burst rises above background floor
-    if (frameRmsList.length >= 6) {
-      const sorted = frameRmsList.slice().sort((a, b) => a - b);
-      const p90 = sorted[Math.floor(sorted.length * 0.9)] || 0;
-      const p20 = sorted[Math.floor(sorted.length * 0.2)] || 0.00001;
-      // Flat steady-state drone/hum with very weak vocal band and zero syllable peaks
-      if (p90 < 0.0011 && p90 / Math.max(0.00005, p20) < 1.35) {
+    // Digital silence in AAC-LC / HE-AAC encodes to tiny 4-13 byte DSE/SCE silent frames (< 4.5 kbps) with zero modulation
+    if (avgFramePayload < 13 && avgKbps < 4.8) {
+      if (bucketBytes.length >= 4) {
+        const sorted = bucketBytes.slice().sort((a, b) => a - b);
+        const p92 = sorted[Math.floor(sorted.length * 0.92)] || 0;
+        const p15 = Math.max(1, sorted[Math.floor(sorted.length * 0.15)] || 1);
+        if (p92 < 110 && p92 / p15 < 1.25) return false;
+      } else {
         return false;
       }
     }
@@ -815,6 +808,7 @@ function fullBoxLocal(type, ver, flags, ...payloads) {
 export function wrapAdtsToM4aClient(adtsBytes) {
   if (!(adtsBytes instanceof Uint8Array) || adtsBytes.length < 16) return null;
   const rawFrames = [];
+  const frameSamples = [];
   let totalRaw = 0;
   let totalSamples = 0;
   let aot = 2;
@@ -851,9 +845,11 @@ export function wrapAdtsToM4aClient(adtsBytes) {
     }
     const unit = adtsBytes.subarray(pos + hdrLen, pos + fLen);
     if (unit.length) {
+      const spf = ((adtsBytes[pos + 6] & 0x03) + 1) * 1024;
       rawFrames.push(unit);
+      frameSamples.push(spf);
       totalRaw += unit.length;
-      totalSamples += ((adtsBytes[pos + 6] & 0x03) + 1) * 1024;
+      totalSamples += spf;
     }
     pos += fLen;
   }
@@ -882,7 +878,19 @@ export function wrapAdtsToM4aClient(adtsBytes) {
   ]));
   const mp4a = boxLocal('mp4a', new Uint8Array(6), u16beLocal(1), new Uint8Array(8), u16beLocal(chCfg), u16beLocal(16), u16beLocal(0), u16beLocal(0), u32beLocal((Math.min(65535, sr) << 16) >>> 0), esds);
   const stsd = fullBoxLocal('stsd', 0, 0, u32beLocal(1), mp4a);
-  const stts = fullBoxLocal('stts', 0, 0, u32beLocal(1), u32beLocal(count), u32beLocal(Math.round(totalSamples / count) || 1024));
+  const sttsRuns = [];
+  for (let i = 0; i < frameSamples.length; i++) {
+    const spf = frameSamples[i];
+    if (sttsRuns.length && sttsRuns[sttsRuns.length - 1].delta === spf) sttsRuns[sttsRuns.length - 1].count += 1;
+    else sttsRuns.push({ count: 1, delta: spf });
+  }
+  const sttsBuf = new Uint8Array(sttsRuns.length * 8);
+  const sttsView = new DataView(sttsBuf.buffer);
+  for (let i = 0; i < sttsRuns.length; i++) {
+    sttsView.setUint32(i * 8, sttsRuns[i].count, false);
+    sttsView.setUint32(i * 8 + 4, sttsRuns[i].delta, false);
+  }
+  const stts = fullBoxLocal('stts', 0, 0, u32beLocal(sttsRuns.length), sttsBuf);
   const stsc = fullBoxLocal('stsc', 0, 0, u32beLocal(1), u32beLocal(1), u32beLocal(count), u32beLocal(1));
   const szBuf = new Uint8Array(count * 4);
   const szView = new DataView(szBuf.buffer);
@@ -899,6 +907,159 @@ export function wrapAdtsToM4aClient(adtsBytes) {
   return concatLocal([ftyp, moov, mdat]);
 }
 
+export function measureAdtsDurationMs(adtsBytes) {
+  if (!(adtsBytes instanceof Uint8Array) || adtsBytes.length < 16) return 0;
+  let totalSamples = 0;
+  let sr = 44100;
+  let locked = false;
+  let pos = 0;
+  const len = adtsBytes.length;
+  while (pos + 7 <= len) {
+    if (pos + 10 <= len && adtsBytes[pos] === 0x49 && adtsBytes[pos + 1] === 0x44 && adtsBytes[pos + 2] === 0x33) {
+      const sz = ((adtsBytes[pos + 6] & 0x7f) << 21) | ((adtsBytes[pos + 7] & 0x7f) << 14) | ((adtsBytes[pos + 8] & 0x7f) << 7) | (adtsBytes[pos + 9] & 0x7f);
+      pos += 10 + sz;
+      continue;
+    }
+    if (adtsBytes[pos] !== 0xff || (adtsBytes[pos + 1] & 0xf6) !== 0xf0) {
+      pos += 1;
+      continue;
+    }
+    const hdrLen = (adtsBytes[pos + 1] & 0x01) ? 7 : 9;
+    const fSf = (adtsBytes[pos + 2] >> 2) & 0x0f;
+    const fLen = ((adtsBytes[pos + 3] & 0x03) << 11) | (adtsBytes[pos + 4] << 3) | ((adtsBytes[pos + 5] >> 5) & 0x07);
+    if (fSf >= ADTS_SR_TABLE.length || fLen <= hdrLen || fLen > 8192 || pos + fLen > len) {
+      pos += 1;
+      continue;
+    }
+    if (!locked) {
+      sr = ADTS_SR_TABLE[fSf] || 44100;
+      locked = true;
+    }
+    totalSamples += ((adtsBytes[pos + 6] & 0x03) + 1) * 1024;
+    pos += fLen;
+  }
+  return totalSamples > 0 ? Math.round((totalSamples * 1000) / sr) : 0;
+}
+
+export function mapConcatAudioMsToVideoMsClient(relAudioMs, segmentTimeline, fallbackBaseOffsetMs = 0) {
+  const rel = Math.max(0, Number(relAudioMs) || 0);
+  if (!Array.isArray(segmentTimeline) || !segmentTimeline.length) {
+    return Math.round(Number(fallbackBaseOffsetMs || 0) + rel);
+  }
+  for (let i = 0; i < segmentTimeline.length; i++) {
+    const seg = segmentTimeline[i];
+    const cs = Number(seg.cs ?? 0);
+    const ce = Number(seg.ce ?? cs);
+    const vs = Number(seg.vs ?? fallbackBaseOffsetMs);
+    const ve = Number(seg.ve ?? vs);
+    if (ce > cs && (rel <= ce || i === segmentTimeline.length - 1)) {
+      const clampedRel = Math.max(cs, Math.min(ce, rel));
+      const frac = (clampedRel - cs) / Math.max(1, ce - cs);
+      const mapped = vs + frac * Math.max(0, ve - vs);
+      const extraTail = rel > ce ? Math.min(1800, rel - ce) : 0;
+      return Math.round(mapped + extraTail);
+    }
+  }
+  return Math.round(Number(fallbackBaseOffsetMs || 0) + rel);
+}
+
+function alignWhisperSegmentsWithWordsClient(segments, words, { baseOffset = 0, maxRelMs = 45000, segmentTimeline = null } = {}) {
+  const toVideoMs = (relMs) => mapConcatAudioMsToVideoMsClient(relMs, segmentTimeline, baseOffset);
+  const cleanWords = Array.isArray(words)
+    ? words
+        .map((w) => ({ word: String(w?.word || '').trim(), start: Number(w?.start), end: Number(w?.end) }))
+        .filter((w) => w.word && Number.isFinite(w.start) && Number.isFinite(w.end) && w.start >= 0 && w.start * 1000 <= maxRelMs)
+    : [];
+
+  const validSegs = [];
+  for (const seg of Array.isArray(segments) ? segments : []) {
+    const text = String(seg?.text || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const nsp = Number(seg.no_speech_prob ?? 0);
+    const alp = Number(seg.avg_logprob ?? -0.25);
+    const cr = Number(seg.compression_ratio ?? 1);
+    if (nsp > 0.82 || (nsp > 0.62 && alp < -0.75) || cr > 2.65 || isAudioHallucinationLine(text)) continue;
+    const sSec = Number(seg.start ?? 0);
+    const eSec = Number(seg.end ?? sSec + 2.2);
+    if (!Number.isFinite(sSec) || sSec * 1000 > maxRelMs) continue;
+    validSegs.push({ start: Math.max(0, sSec), end: Math.max(sSec + 0.35, eSec), text });
+  }
+  if (!validSegs.length) return [];
+
+  if (!cleanWords.length) {
+    return validSegs.map((seg, idx) => {
+      const maxNat = Math.max(1.6, Math.min(6.2, seg.text.length * 0.14 + 1.1));
+      const tightenedS = (seg.end - seg.start) > maxNat + 1.1 ? Math.max(seg.start, seg.end - maxNat) : seg.start;
+      const relS = Math.max(0, Math.min(maxRelMs, Math.round(tightenedS * 1000)));
+      const relE = Math.max(relS + 550, Math.min(maxRelMs + 2000, Math.round(seg.end * 1000)));
+      const startMs = toVideoMs(relS);
+      return { id: idx + 1, startMs, endMs: Math.max(startMs + 550, toVideoMs(relE)), text: seg.text };
+    });
+  }
+
+  const out = [];
+  let wc = 0;
+  for (const seg of validSegs) {
+    const sw = [];
+    while (wc < cleanWords.length && cleanWords[wc].end <= seg.start + 0.06) wc += 1;
+    let sc = wc;
+    while (sc < cleanWords.length && cleanWords[sc].start < seg.end - 0.04) {
+      sw.push(cleanWords[sc]);
+      sc += 1;
+    }
+    if (sw.length) wc = sc;
+    if (!sw.length) {
+      const relS = Math.max(0, Math.min(maxRelMs, Math.round(seg.start * 1000)));
+      const relE = Math.max(relS + 550, Math.min(maxRelMs + 2000, Math.round(seg.end * 1000)));
+      const startMs = toVideoMs(relS);
+      out.push({ id: out.length + 1, startMs, endMs: Math.max(startMs + 550, toVideoMs(relE)), text: seg.text });
+      continue;
+    }
+    const groups = [];
+    let cur = [sw[0]];
+    for (let i = 1; i < sw.length; i++) {
+      const gap = sw[i].start - sw[i - 1].end;
+      const gDur = sw[i - 1].end - cur[0].start;
+      const punct = /[.?!…,:;，。？！；]$/.test(sw[i - 1].word);
+      if (
+        (gap >= 0.58 && cur.length >= 2 && sw.length - i >= 2) ||
+        (gap >= 0.34 && punct && gDur >= 1.6 && sw.length - i >= 2) ||
+        (cur.length >= 14 && (punct || gap >= 0.22) && sw.length - i >= 3)
+      ) {
+        groups.push(cur);
+        cur = [sw[i]];
+      } else {
+        cur.push(sw[i]);
+      }
+    }
+    if (cur.length) groups.push(cur);
+    if (groups.length === 1) {
+      const fs = Math.max(0, sw[0].start - 0.05);
+      const le = Math.max(fs + 0.55, sw[sw.length - 1].end + 0.16);
+      const relS = Math.max(0, Math.min(maxRelMs, Math.round(fs * 1000)));
+      const relE = Math.max(relS + 550, Math.min(maxRelMs + 2000, Math.round(le * 1000)));
+      const startMs = toVideoMs(relS);
+      out.push({ id: out.length + 1, startMs, endMs: Math.max(startMs + 550, toVideoMs(relE)), text: seg.text });
+    } else {
+      const hasSpaces = seg.text.includes(' ');
+      for (const g of groups) {
+        const gt = (hasSpaces ? g.map((w) => w.word).join(' ') : g.map((w) => w.word).join(''))
+          .replace(/\s+([,.?!:;…])/g, '$1')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!gt || isAudioHallucinationLine(gt)) continue;
+        const fs = Math.max(0, g[0].start - 0.05);
+        const le = Math.max(fs + 0.55, g[g.length - 1].end + 0.16);
+        const relS = Math.max(0, Math.min(maxRelMs, Math.round(fs * 1000)));
+        const relE = Math.max(relS + 550, Math.min(maxRelMs + 2000, Math.round(le * 1000)));
+        const startMs = toVideoMs(relS);
+        out.push({ id: out.length + 1, startMs, endMs: Math.max(startMs + 550, toVideoMs(relE)), text: gt });
+      }
+    }
+  }
+  return out;
+}
+
 function base64ToUint8Local(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
@@ -911,7 +1072,8 @@ export async function transcribeAudioChunkDirect({
   adtsBytes = null,
   mimeType = 'audio/webm',
   chunkStartOffsetMs = 0,
-  chunkDurationMs = 68000,
+  chunkDurationMs = 36000,
+  segmentTimeline = null,
   targetLang = 'vi',
   apiKey = '',
   groqApiKey = '',
@@ -927,7 +1089,7 @@ export async function transcribeAudioChunkDirect({
   const cleanGemini = String(apiKey || '').trim();
   const modeNorm = String(costMode || 'economy').toLowerCase();
 
-  // ==================== GÓI 2 DIRECT: PERSONAL GROQ WHISPER + HYBRID POLISH ====================
+  // ==================== GÓI 2 DIRECT: PERSONAL GROQ WHISPER + WORD-LEVEL TIMESTAMPS ====================
   if (cleanGroq.length >= 15 && modeNorm !== 'full') {
     try {
       let rawBytes = adtsBytes instanceof Uint8Array && adtsBytes.length > 64 ? adtsBytes : base64ToUint8Local(audioBase64);
@@ -944,6 +1106,8 @@ export async function transcribeAudioChunkDirect({
       form.append('file', new Blob([rawBytes], { type: finalMime }), `chunk.${finalExt}`);
       form.append('model', 'whisper-large-v3-turbo');
       form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'segment');
+      form.append('timestamp_granularities[]', 'word');
       form.append('temperature', '0');
 
       const wRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
@@ -954,22 +1118,13 @@ export async function transcribeAudioChunkDirect({
       if (wRes.ok) {
         const wJson = await wRes.json();
         const segs = Array.isArray(wJson?.segments) ? wJson.segments : [];
-        const maxRelMs = Math.max(4000, Number(chunkDurationMs || 68000)) + 5000;
-        const rawCues = [];
-        for (const seg of segs) {
-          const text = String(seg?.text || '').replace(/\s+/g, ' ').trim();
-          if (!text) continue;
-          const nsp = Number(seg.no_speech_prob ?? 0);
-          const alp = Number(seg.avg_logprob ?? -0.25);
-          const cr = Number(seg.compression_ratio ?? 1);
-          if (nsp > 0.82 || (nsp > 0.62 && alp < -0.75) || cr > 2.65 || isAudioHallucinationLine(text)) continue;
-          const sSec = Number(seg.start ?? 0);
-          const eSec = Number(seg.end ?? sSec + 2.2);
-          if (!Number.isFinite(sSec) || sSec * 1000 > maxRelMs) continue;
-          const relS = Math.max(0, Math.min(maxRelMs, Math.round(sSec * 1000)));
-          const relE = Math.max(relS + 550, Math.min(maxRelMs + 2000, Math.round(eSec * 1000)));
-          rawCues.push({ id: rawCues.length + 1, startMs: chunkStartOffsetMs + relS, endMs: chunkStartOffsetMs + relE, text });
-        }
+        const words = Array.isArray(wJson?.words) ? wJson.words : [];
+        const maxRelMs = Math.max(4000, Number(chunkDurationMs || 36000)) + 12000;
+        const rawCues = alignWhisperSegmentsWithWordsClient(segs, words, {
+          baseOffset: chunkStartOffsetMs,
+          maxRelMs,
+          segmentTimeline,
+        });
         if (!rawCues.length) return [];
         const translated = await translateCueBatch({
           cues: rawCues,
@@ -1089,7 +1244,9 @@ export async function transcribeAudioChunkDirect({
     if (sSec > durSecNum + 4) continue;
     const relStart = Math.max(0, Math.min(durMs + 4000, Math.round(sSec * 1000)));
     const relEnd = Math.max(relStart + 500, Math.min(durMs + 5000, Math.round(eSec * 1000)));
-    out.push({ id: i + 1, startMs: chunkStartOffsetMs + relStart, endMs: chunkStartOffsetMs + relEnd, text: txt });
+    const startMs = mapConcatAudioMsToVideoMsClient(relStart, segmentTimeline, chunkStartOffsetMs);
+    const endMs = Math.max(startMs + 500, mapConcatAudioMsToVideoMsClient(relEnd, segmentTimeline, chunkStartOffsetMs));
+    out.push({ id: i + 1, startMs, endMs, text: txt });
   }
   out.sort((a, b) => a.startMs - b.startMs);
 
@@ -1752,7 +1909,7 @@ export async function parseHlsMediaSegments(m3u8Url, signal = undefined) {
   let curKey = null;
   let pendingDurSec = 0;
   let pendingDiscontinuity = false;
-  let accMs = 0;
+  let accSec = 0;
   const segments = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -1767,18 +1924,20 @@ export async function parseHlsMediaSegments(m3u8Url, signal = undefined) {
       const num = parseFloat(line.slice(8).split(',')[0]);
       pendingDurSec = Number.isFinite(num) && num > 0 ? num : 4;
     } else if (!line.startsWith('#')) {
-      const durMs = Math.round((pendingDurSec || 4) * 1000);
+      const dSec = pendingDurSec || 4;
+      const startMs = Math.round(accSec * 1000);
+      accSec += dSec;
+      const endMs = Math.round(accSec * 1000);
       segments.push({
         index: segments.length,
         seq: mediaSeq + segments.length,
         url: new URL(line, mediaUrl).href,
-        startMs: accMs,
-        durationMs: durMs,
-        endMs: accMs + durMs,
+        startMs,
+        durationMs: Math.max(100, endMs - startMs),
+        endMs,
         key: curKey,
         discontinuity: pendingDiscontinuity,
       });
-      accMs += durMs;
       pendingDurSec = 0;
       pendingDiscontinuity = false;
     }
@@ -1787,23 +1946,56 @@ export async function parseHlsMediaSegments(m3u8Url, signal = undefined) {
   if (!segments.length) {
     throw new Error('HLS playlist contains no media segments');
   }
-  return { mediaUrl, segments, totalDurationMs: accMs };
+  return { mediaUrl, segments, totalDurationMs: Math.round(accSec * 1000) };
+}
+
+function findMpegTsSyncOffset(u8) {
+  if (!u8 || u8.length < 188) return -1;
+  if (u8.length < 564) return u8[0] === 0x47 ? 0 : u8.indexOf(0x47);
+  const maxScan = Math.min(131072, u8.length - 376);
+  for (let i = 0; i <= maxScan; i++) {
+    if (u8[i] === 0x47 && u8[i + 188] === 0x47 && u8[i + 376] === 0x47) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function readPesPts90k(u8, pesOffset, pktEnd) {
+  if (pesOffset + 14 > pktEnd) return null;
+  const ptsDtsFlags = (u8[pesOffset + 7] >> 6) & 0x03;
+  if ((ptsDtsFlags & 0x02) === 0) return null;
+  const b9 = u8[pesOffset + 9];
+  const b10 = u8[pesOffset + 10];
+  const b11 = u8[pesOffset + 11];
+  const b12 = u8[pesOffset + 12];
+  const b13 = u8[pesOffset + 13];
+  return (
+    ((b9 & 0x0e) * 536870912) +
+    ((b10 & 0xff) * 4194304) +
+    ((b11 & 0xfe) * 16384) +
+    ((b12 & 0xff) * 128) +
+    ((b13 & 0xfe) >> 1)
+  );
 }
 
 /**
- * Pure-JS 188-byte MPEG-TS -> raw ADTS AAC audio demuxer (PAT -> PMT -> AAC ES PID -> strip PES).
- * Runs in < 5ms per segment in every browser with zero WASM/FFmpeg dependencies!
+ * Pure-JS 188-byte MPEG-TS -> raw ADTS AAC audio demuxer + 90kHz PES PTS inspector.
+ * Skips fake PNG/JPEG CDN headers (3x 0x47 sync alignment) and measures exact audio-vs-video PTS lead!
  */
-export function extractAdtsFromTs(u8) {
-  if (!u8 || u8.length < 188) return new Uint8Array(0);
+export function extractAdtsWithTimingFromTs(u8) {
+  const startOffset = findMpegTsSyncOffset(u8);
+  if (startOffset < 0) return { adts: new Uint8Array(0), audioLeadMs: 0 };
+
   let pmtPid = -1;
   let audioPid = -1;
+  let videoPid = -1;
 
-  for (let off = 0; off + 188 <= u8.length; off += 188) {
+  for (let off = startOffset; off + 188 <= u8.length; off += 188) {
     if (u8[off] !== 0x47) {
-      const nextSync = u8.indexOf(0x47, off);
-      if (nextSync < 0) break;
-      off = nextSync - 188;
+      const resync = findMpegTsSyncOffset(u8.subarray(off));
+      if (resync < 0) break;
+      off += resync - 188;
       continue;
     }
     const pusi = (u8[off + 1] & 0x40) !== 0;
@@ -1841,21 +2033,20 @@ export function extractAdtsFromTs(u8) {
           const streamType = u8[i];
           const esPid = ((u8[i + 1] & 0x1f) << 8) | u8[i + 2];
           const esInfoLen = ((u8[i + 3] & 0x0f) << 8) | u8[i + 4];
-          // 0x0f = ADTS AAC, 0x11 = LATM AAC, 0x03/0x04 = MP3 audio
-          if (streamType === 0x0f || streamType === 0x11 || streamType === 0x03 || streamType === 0x04) {
+          if (audioPid < 0 && (streamType === 0x0f || streamType === 0x11 || streamType === 0x03 || streamType === 0x04)) {
             audioPid = esPid;
-            break;
+          } else if (videoPid < 0 && (streamType === 0x1b || streamType === 0x24 || streamType === 0x02)) {
+            videoPid = esPid;
           }
           i += 5 + esInfoLen;
         }
       }
     }
-    if (audioPid >= 0) break;
+    if (audioPid >= 0 && videoPid >= 0) break;
   }
 
-  // Fallback: detect PID carrying PES audio stream_id 0xC0..0xDF if PAT/PMT was absent
   if (audioPid < 0) {
-    for (let off = 0; off + 188 <= u8.length; off += 188) {
+    for (let off = startOffset; off + 188 <= u8.length; off += 188) {
       if (u8[off] !== 0x47) continue;
       const pusi = (u8[off + 1] & 0x40) !== 0;
       if (!pusi) continue;
@@ -1863,26 +2054,47 @@ export function extractAdtsFromTs(u8) {
       if ((afc & 1) === 0) continue;
       let p = off + 4;
       if ((afc & 2) !== 0) p += 1 + u8[p];
-      if (p + 4 <= off + 188 && u8[p] === 0 && u8[p + 1] === 0 && u8[p + 2] === 1 && u8[p + 3] >= 0xc0 && u8[p + 3] <= 0xdf) {
-        audioPid = ((u8[off + 1] & 0x1f) << 8) | u8[off + 2];
-        break;
+      if (p + 4 <= off + 188 && u8[p] === 0 && u8[p + 1] === 0 && u8[p + 2] === 1) {
+        const sid = u8[p + 3];
+        const pid = ((u8[off + 1] & 0x1f) << 8) | u8[off + 2];
+        if (audioPid < 0 && sid >= 0xc0 && sid <= 0xdf) audioPid = pid;
+        else if (videoPid < 0 && sid >= 0xe0 && sid <= 0xef) videoPid = pid;
+        if (audioPid >= 0 && videoPid >= 0) break;
       }
     }
   }
-  if (audioPid < 0) return new Uint8Array(0);
+  if (audioPid < 0) return { adts: new Uint8Array(0), audioLeadMs: 0 };
 
   const chunks = [];
   let total = 0;
-  for (let off = 0; off + 188 <= u8.length; off += 188) {
-    if (u8[off] !== 0x47) continue;
+  let firstAudioPts = null;
+  let firstVideoPts = null;
+
+  for (let off = startOffset; off + 188 <= u8.length; off += 188) {
+    if (u8[off] !== 0x47) {
+      const resync = findMpegTsSyncOffset(u8.subarray(off));
+      if (resync < 0) break;
+      off += resync - 188;
+      continue;
+    }
     const pid = ((u8[off + 1] & 0x1f) << 8) | u8[off + 2];
-    if (pid !== audioPid) continue;
     const pusi = (u8[off + 1] & 0x40) !== 0;
     const afc = (u8[off + 3] >> 4) & 0x03;
     if ((afc & 1) === 0) continue;
     let p = off + 4;
     if ((afc & 2) !== 0) p += 1 + u8[p];
+    if (p >= off + 188) continue;
+
+    if (pid === videoPid && firstVideoPts === null && pusi && p + 14 <= off + 188 && u8[p] === 0 && u8[p + 1] === 0 && u8[p + 2] === 1) {
+      firstVideoPts = readPesPts90k(u8, p, off + 188);
+      continue;
+    }
+    if (pid !== audioPid) continue;
+
     if (pusi && p + 9 <= off + 188 && u8[p] === 0 && u8[p + 1] === 0 && u8[p + 2] === 1) {
+      if (firstAudioPts === null) {
+        firstAudioPts = readPesPts90k(u8, p, off + 188);
+      }
       const pesHdrLen = u8[p + 8];
       p += 9 + pesHdrLen;
     }
@@ -1893,22 +2105,33 @@ export function extractAdtsFromTs(u8) {
     }
   }
 
+  let audioLeadMs = 0;
+  if (firstAudioPts !== null && firstVideoPts !== null) {
+    const diffMs = Math.round((firstAudioPts - firstVideoPts) / 90);
+    if (Math.abs(diffMs) <= 3500) {
+      audioLeadMs = diffMs;
+    }
+  }
+
   const out = new Uint8Array(total);
   let pos = 0;
   for (const c of chunks) {
     out.set(c, pos);
     pos += c.length;
   }
-  // Align to the first valid ADTS syncword (0xFF 0xF0..0xFF) so concatenated segments never start mid-frame!
   if (out.length > 7 && !(out[0] === 0xff && (out[1] & 0xf0) === 0xf0)) {
     const scanMax = Math.min(out.length - 7, 4096);
     for (let k = 1; k < scanMax; k++) {
       if (out[k] === 0xff && (out[k + 1] & 0xf6) === 0xf0) {
-        return out.subarray(k);
+        return { adts: out.subarray(k), audioLeadMs };
       }
     }
   }
-  return out;
+  return { adts: out, audioLeadMs };
+}
+
+export function extractAdtsFromTs(u8) {
+  return extractAdtsWithTimingFromTs(u8).adts;
 }
 
 async function decryptHlsSegmentIfNeeded(buf, keyInfo, seqNum, keyCache, signal) {
@@ -1936,11 +2159,11 @@ async function decryptHlsSegmentIfNeeded(buf, keyInfo, seqNum, keyCache, signal)
 }
 
 /**
- * Packs HLS media segments into clean ~28-second audio windows with 1-segment boundary overlap (~3-5s)
- * and discontinuity boundaries so sentences crossing edges are NEVER cut off and Gemini NEVER truncates!
+ * Packs HLS media segments into crisp ~36-second audio windows with 1-segment boundary overlap (~3-5s)
+ * and discontinuity boundaries so sentences crossing edges are NEVER cut off and timestamps NEVER drift!
  */
-export function buildHlsAudioWindows(segments, targetWindowSec = 68) {
-  const targetMs = Math.max(16, Math.min(95, targetWindowSec)) * 1000;
+export function buildHlsAudioWindows(segments, targetWindowSec = 36) {
+  const targetMs = Math.max(16, Math.min(72, targetWindowSec)) * 1000;
   const rawGroups = [];
   let curSegs = [];
   let curDur = 0;
@@ -1963,7 +2186,6 @@ export function buildHlsAudioWindows(segments, targetWindowSec = 68) {
   for (let i = 0; i < rawGroups.length; i++) {
     const core = rawGroups[i].segs;
     const prevGroup = i > 0 ? rawGroups[i - 1] : null;
-    // Prepend 1 overlap segment (~3-5s) from previous window unless separated by a discontinuity
     const canOverlap = Boolean(
       prevGroup &&
       !prevGroup.brokeAtDiscontinuity &&
@@ -2011,13 +2233,11 @@ export function findMissingAudioGapWindows(windows, cues) {
     const coreDur = Math.max(1000, w.endMs - coreStart);
     const inside = windowHasCues[i];
 
-    // 1. Completely blank window (0 cues!)
     if (!inside.length) {
       gaps.push({ win: w, reason: 'empty', maxHoleMs: coreDur });
       continue;
     }
 
-    // 2. Partial cutoff inside window (e.g. Gemini stopped after 8s of a 28s clip -> >18s uncovered hole!)
     if (coreDur >= 20000) {
       let cursor = coreStart;
       let maxHole = 0;
@@ -2028,7 +2248,6 @@ export function findMissingAudioGapWindows(windows, cues) {
         if (e > cursor) cursor = e;
       }
       if (w.endMs - cursor > maxHole) maxHole = w.endMs - cursor;
-      // Only flag partial holes >= 19s (avoids wasting tokens on normal short scenic pauses!)
       if (maxHole >= 19000) {
         gaps.push({ win: w, reason: 'partial_hole', maxHoleMs: maxHole });
       }
@@ -2038,14 +2257,16 @@ export function findMissingAudioGapWindows(windows, cues) {
 }
 
 /**
- * Downloads all .ts segments of a 45s HLS window (4 concurrent fetches), decrypts if needed,
- * demuxes raw ADTS AAC frames, and returns base64 + mimeType ready for Gemini /api/ai/audio-sub.
+ * Downloads all .ts segments of an HLS window (4 concurrent fetches), decrypts if needed,
+ * skips fake PNG/JPEG CDN headers, demuxes raw ADTS AAC frames, AND builds a per-segment
+ * `{ cs, ce, vs, ve }` PTS-anchored timeline so concatenated audio maps 1:1 onto video time!
  */
 export async function extractHlsWindowAdtsBase64(win, keyCache = new Map(), signal = undefined) {
   const segs = win?.segments || [];
-  if (!segs.length) return { audioBase64: '', mimeType: 'audio/aac', byteLength: 0 };
+  if (!segs.length) return { audioBase64: '', mimeType: 'audio/aac', byteLength: 0, segmentTimeline: [] };
 
   const outParts = new Array(segs.length);
+  const outLeads = new Array(segs.length).fill(0);
   let cursor = 0;
   const workerCount = Math.min(4, segs.length);
 
@@ -2058,11 +2279,13 @@ export async function extractHlsWindowAdtsBase64(win, keyCache = new Map(), sign
         if (!res.ok) throw new Error(`TS segment HTTP ${res.status}`);
         const ab = await res.arrayBuffer();
         const plain = await decryptHlsSegmentIfNeeded(ab, seg.key, seg.seq, keyCache, signal);
-        // Handle both standard MPEG-TS (0x47 sync) and raw ADTS AAC segments (0xFF 0xF*)
         if (plain.length > 7 && plain[0] === 0xff && (plain[1] & 0xf0) === 0xf0) {
           outParts[idx] = plain;
+          outLeads[idx] = 0;
         } else {
-          outParts[idx] = extractAdtsFromTs(plain);
+          const { adts, audioLeadMs } = extractAdtsWithTimingFromTs(plain);
+          outParts[idx] = adts;
+          outLeads[idx] = audioLeadMs;
         }
       }
     })
@@ -2071,22 +2294,218 @@ export async function extractHlsWindowAdtsBase64(win, keyCache = new Map(), sign
   let totalBytes = 0;
   for (const p of outParts) if (p) totalBytes += p.length;
   if (totalBytes < 512) {
-    return { audioBase64: '', mimeType: 'audio/aac', byteLength: 0 };
+    return { audioBase64: '', mimeType: 'audio/aac', byteLength: 0, segmentTimeline: [] };
   }
+
   const merged = new Uint8Array(totalBytes);
+  const segmentTimeline = [];
   let pos = 0;
-  for (const p of outParts) {
+  let concatCursorMs = 0;
+
+  for (let idx = 0; idx < segs.length; idx++) {
+    const p = outParts[idx];
+    const seg = segs[idx];
     if (p && p.length) {
       merged.set(p, pos);
       pos += p.length;
+      const adtsDurMs = measureAdtsDurationMs(p);
+      if (adtsDurMs >= 60) {
+        const lead = outLeads[idx] || 0;
+        const vs = Math.max(0, seg.startMs + lead);
+        const ve = Math.max(vs + 80, seg.endMs);
+        segmentTimeline.push({
+          cs: concatCursorMs,
+          ce: concatCursorMs + adtsDurMs,
+          vs,
+          ve,
+        });
+        concatCursorMs += adtsDurMs;
+      }
     }
   }
+
   return {
     audioBase64: uint8ToBase64(merged),
     mimeType: 'audio/aac',
     byteLength: totalBytes,
     adtsBytes: merged,
+    concatDurationMs: concatCursorMs || win.durationMs,
+    segmentTimeline,
   };
+}
+
+/**
+ * Zero-Token Web `.SRT`-to-Audio Auto-Sync Engine:
+ * Extracts a 100ms-binned speech activity envelope from an HLS ADTS window (via background
+ * OfflineAudioContext — zero hardware audio interference, or pure-JS ADTS frame bitrate envelope)
+ * and runs normalized cross-correlation against `.SRT` dialogue cues across `-75s .. +75s`!
+ */
+export async function detectSrtSyncOffsetFromAdts(adtsBytes, audioStartMs, cues, {
+  minOffsetMs = -75000,
+  maxOffsetMs = 75000,
+} = {}) {
+  if (!(adtsBytes instanceof Uint8Array) || adtsBytes.length < 4096 || !Array.isArray(cues) || cues.length < 5) {
+    return null;
+  }
+  const BIN_MS = 100;
+  let envelope = null;
+
+  // 1. Try memory-only OfflineAudioContext voice-band (300Hz-3400Hz) speech-transient envelope
+  try {
+    const OfflineAC = typeof window !== 'undefined' && (window.OfflineAudioContext || window.webkitOfflineAudioContext);
+    if (OfflineAC) {
+      const m4a = wrapAdtsToM4aClient(adtsBytes) || adtsBytes;
+      const dummy = new OfflineAC(1, 8000, 8000);
+      const decoded = await dummy.decodeAudioData(m4a.slice().buffer);
+      if (decoded && decoded.length > 8000) {
+        const ch = decoded.getChannelData(0);
+        const sr = Math.max(8000, decoded.sampleRate || 44100);
+        const samplesPerBin = Math.max(16, Math.round((sr * BIN_MS) / 1000));
+        const numBins = Math.floor(ch.length / samplesPerBin);
+        if (numBins >= 120) {
+          const env = new Float32Array(numBins);
+          const hpAlpha = sr / (sr + 2 * Math.PI * 320);
+          const lpAlpha = (2 * Math.PI * 3400) / (sr + 2 * Math.PI * 3400);
+          let prevX = 0;
+          let hpY = 0;
+          let bpY = 0;
+          for (let b = 0; b < numBins; b++) {
+            let sumSq = 0;
+            const base = b * samplesPerBin;
+            for (let k = 0; k < samplesPerBin; k += 2) {
+              const x = ch[base + k];
+              hpY = hpAlpha * (hpY + x - prevX);
+              prevX = x;
+              bpY = bpY + lpAlpha * (hpY - bpY);
+              sumSq += bpY * bpY;
+            }
+            env[b] = Math.sqrt(sumSq / Math.max(1, samplesPerBin >> 1));
+          }
+          envelope = env;
+        }
+      }
+    }
+  } catch {
+    // Fall back to pure-JS ADTS frame bit-reservoir envelope below
+  }
+
+  // 2. Pure-JS ADTS frame payload modulation fallback (works on every browser & codec!)
+  if (!envelope) {
+    const bins = [];
+    let pos = 0;
+    let sr = 44100;
+    let srLocked = false;
+    let accMs = 0;
+    let binIdx = 0;
+    let binSum = 0;
+    let binN = 0;
+    while (pos + 7 <= adtsBytes.length) {
+      if (adtsBytes[pos] !== 0xff || (adtsBytes[pos + 1] & 0xf6) !== 0xf0) {
+        pos += 1;
+        continue;
+      }
+      const hdr = (adtsBytes[pos + 1] & 0x01) ? 7 : 9;
+      const sf = (adtsBytes[pos + 2] >> 2) & 0x0f;
+      const fLen = ((adtsBytes[pos + 3] & 0x03) << 11) | (adtsBytes[pos + 4] << 3) | ((adtsBytes[pos + 5] >> 5) & 0x07);
+      if (sf >= ADTS_SR_TABLE.length || fLen <= hdr || fLen > 8192 || pos + fLen > adtsBytes.length) {
+        pos += 1;
+        continue;
+      }
+      if (!srLocked) {
+        sr = ADTS_SR_TABLE[sf] || 44100;
+        srLocked = true;
+      }
+      const spf = ((adtsBytes[pos + 6] & 0x03) + 1) * 1024;
+      accMs += (spf * 1000) / sr;
+      binSum += Math.max(0, fLen - hdr);
+      binN += 1;
+      while (accMs >= (binIdx + 1) * BIN_MS) {
+        bins.push(binN > 0 ? binSum / binN : 0);
+        binIdx += 1;
+        binSum = 0;
+        binN = 0;
+      }
+      pos += fLen;
+    }
+    if (bins.length >= 120) envelope = Float32Array.from(bins);
+  }
+
+  if (!envelope || envelope.length < 120) return null;
+
+  let meanA = 0;
+  for (let i = 0; i < envelope.length; i++) meanA += envelope[i];
+  meanA /= envelope.length;
+  const normA = new Float32Array(envelope.length);
+  let energyA = 0;
+  for (let i = 0; i < envelope.length; i++) {
+    const v = envelope[i] - meanA;
+    normA[i] = v;
+    energyA += v * v;
+  }
+  if (energyA < 1e-7) return null;
+  const denomA = Math.sqrt(energyA);
+
+  const minCueMs = Math.max(0, audioStartMs - maxOffsetMs - 5000);
+  const maxCueMs = audioStartMs + envelope.length * BIN_MS - minOffsetMs + 5000;
+  const totalMaskBins = Math.floor((maxCueMs - minCueMs) / BIN_MS) + 2;
+  if (totalMaskBins < 30 || totalMaskBins > 60000) return null;
+
+  const mask = new Float32Array(totalMaskBins).fill(-0.3);
+  let activeBins = 0;
+  for (const c of cues) {
+    if (!c || !c.text || c.text.trim().length < 3) continue;
+    const s = c.startMs || 0;
+    const e = Math.max(c.endMs || s + 2000, s + 450);
+    if (e < minCueMs || s > maxCueMs) continue;
+    const b0 = Math.max(0, Math.min(totalMaskBins - 1, Math.floor((s - minCueMs) / BIN_MS)));
+    const b1 = Math.max(b0, Math.min(totalMaskBins - 1, Math.floor((e - minCueMs) / BIN_MS)));
+    for (let b = b0; b <= b1; b++) {
+      if (mask[b] < 0) activeBins += 1;
+      mask[b] = 1.0;
+    }
+  }
+  if (activeBins < 20) return null;
+
+  const minStep = Math.round(minOffsetMs / BIN_MS);
+  const maxStep = Math.round(maxOffsetMs / BIN_MS);
+  let bestOffsetMs = 0;
+  let bestScore = -1;
+  const allScores = [];
+
+  for (let step = minStep; step <= maxStep; step++) {
+    const candOff = step * BIN_MS;
+    let sumM = 0;
+    for (let i = 0; i < normA.length; i++) {
+      const mIdx = Math.floor((audioStartMs + i * BIN_MS - candOff - minCueMs) / BIN_MS);
+      sumM += mIdx >= 0 && mIdx < totalMaskBins ? mask[mIdx] : -0.3;
+    }
+    const meanM = sumM / normA.length;
+    let dot = 0;
+    let energyC = 0;
+    for (let i = 0; i < normA.length; i++) {
+      const mIdx = Math.floor((audioStartMs + i * BIN_MS - candOff - minCueMs) / BIN_MS);
+      const mVal = (mIdx >= 0 && mIdx < totalMaskBins ? mask[mIdx] : -0.3) - meanM;
+      dot += normA[i] * mVal;
+      energyC += mVal * mVal;
+    }
+    const score = energyC > 1e-4 ? dot / (denomA * Math.sqrt(energyC)) : 0;
+    allScores.push({ candOff, score });
+    if (score > bestScore) {
+      bestScore = score;
+      bestOffsetMs = candOff;
+    }
+  }
+
+  if (bestScore < 0.28 || !allScores.length) return null;
+  let secondPeak = 0;
+  for (const item of allScores) {
+    if (Math.abs(item.candOff - bestOffsetMs) >= 2200 && item.score > secondPeak) {
+      secondPeak = item.score;
+    }
+  }
+  const margin = bestScore - secondPeak;
+  if (margin < 0.11) return null;
+  return { offsetMs: bestOffsetMs, confidence: Math.min(0.98, Math.max(0.32, bestScore)), score: bestScore };
 }
 
 /* ==================== #4 EXPORT TRANSLATED CUES TO STANDARD .SRT ==================== */

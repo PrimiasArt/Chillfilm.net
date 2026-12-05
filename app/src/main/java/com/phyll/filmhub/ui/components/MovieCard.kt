@@ -2,7 +2,8 @@ package com.phyll.filmhub.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,12 +24,12 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -288,31 +289,38 @@ fun MovieCard(
 
                 // 1-Tap Quick-Like / Save Heart Button directly on Poster Card (Touch tap OR TV Remote Long-Press OK)
                 if (onToggleFavorite != null && movie.contentType != ContentType.LIVE_CHANNEL) {
+                    val heartInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 6.dp, bottom = if (progressFraction > 0.01f) 8.dp else 6.dp)
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(if (isFavorite) Color(0xFFE11D48) else Color(0xC80A0C12))
-                            .border(
-                                width = 1.dp,
-                                color = if (isFavorite) Color(0xFFFDA4AF) else Color(0x42FFFFFF),
-                                shape = CircleShape
-                            )
-                            .pointerInput(movie.id, isFavorite) {
-                                detectTapGestures(
-                                    onTap = { onToggleFavorite() }
-                                )
-                            },
+                            .padding(end = 3.dp, bottom = if (progressFraction > 0.01f) 5.dp else 3.dp)
+                            .size(36.dp)
+                            .clickable(
+                                interactionSource = heartInteraction,
+                                indication = null,
+                                onClick = { onToggleFavorite() }
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            contentDescription = if (isFavorite) "Đã lưu Yêu thích" else "Thích nhanh",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.5.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(if (isFavorite) Color(0xFFE11D48) else Color(0xD80A0C12))
+                                .border(
+                                    width = 1.2.dp,
+                                    color = if (isFavorite) Color(0xFFFDA4AF) else Color(0x58FFFFFF),
+                                    shape = CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = if (isFavorite) "Bỏ tim / Xóa khỏi Yêu thích" else "Thích nhanh",
+                                tint = Color.White,
+                                modifier = Modifier.size(15.5.dp)
+                            )
+                        }
                     }
                 }
 

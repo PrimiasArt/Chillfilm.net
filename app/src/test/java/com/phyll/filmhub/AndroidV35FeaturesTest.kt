@@ -331,4 +331,47 @@ class AndroidV35FeaturesTest {
         assertTrue(fullAscii.contains("mp4a"))
         assertTrue(fullAscii.contains("mdat"))
     }
+
+    @Test
+    fun v372_shortCategoryHhpandaPiecewiseAudioTimingAndDisableSubGuard() {
+        // 1. Short & HHPanda categories resolve and localize across all 5 languages
+        assertEquals(com.phyll.filmhub.model.CountryCategory.SHORT, com.phyll.filmhub.model.CountryCategory.fromSlugOrName("phim-ngan"))
+        assertEquals(com.phyll.filmhub.model.CountryCategory.SHORT, com.phyll.filmhub.model.CountryCategory.fromSlugOrName("短剧"))
+        assertEquals(com.phyll.filmhub.model.CountryCategory.HHPANDA, com.phyll.filmhub.model.CountryCategory.fromSlugOrName("hhpanda"))
+        for (lang in com.phyll.filmhub.ui.i18n.AppLanguage.entries) {
+            val s = com.phyll.filmhub.ui.i18n.AppStrings.forLanguage(lang)
+            assertTrue(s.countryName(com.phyll.filmhub.model.CountryCategory.SHORT).isNotBlank())
+            assertTrue(s.countryName(com.phyll.filmhub.model.CountryCategory.HHPANDA).isNotBlank())
+        }
+
+        // 2. Suggestive short dramas ("擦边短剧") are strictly blocked while normal Short Drama passes
+        assertTrue(com.phyll.filmhub.data.ContentSafetyFilter.isBlockedCategoryTag("擦边短剧"))
+        assertFalse(com.phyll.filmhub.data.ContentSafetyFilter.isBlockedCategoryTag("短剧"))
+
+        // 3. Piecewise segmentTimeline eliminates cumulative HLS segment gap/drop drift
+        // Segment 0: audio 0..4000ms -> video 10000..14000ms
+        // Segment 1 (after a dropped 4s segment): audio 4000..8000ms -> video 18000..22000ms
+        val segTimeline = JSONArray()
+            .put(org.json.JSONObject().put("cs", 0L).put("ce", 4_000L).put("vs", 10_000L).put("ve", 14_000L))
+            .put(org.json.JSONObject().put("cs", 4_000L).put("ce", 8_000L).put("vs", 18_000L).put("ve", 22_000L))
+        assertEquals(
+            12_000L,
+            com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.mapConcatAudioMsToVideoMs(2_000L, segTimeline, 10_000L)
+        )
+        assertEquals(
+            20_000L,
+            com.phyll.filmhub.subtitle.GeminiAudioSubtitleGenerator.mapConcatAudioMsToVideoMs(6_000L, segTimeline, 10_000L)
+        )
+
+        // 4. Disabling subtitles stops active jobs and clears rendered lines immediately
+        val mgr = ThaiSubtitleManager(cacheDir = null)
+        try {
+            mgr.setSubtitlesEnabled(false, config = com.phyll.filmhub.model.SubtitleStyleConfig(subtitlesEnabled = false))
+            assertNull(mgr.renderState.value.primaryThaiText)
+            assertFalse(mgr.renderState.value.isTranslating)
+            assertEquals("Sub: Đang tắt", mgr.renderState.value.statusBadge)
+        } finally {
+            mgr.release()
+        }
+    }
 }

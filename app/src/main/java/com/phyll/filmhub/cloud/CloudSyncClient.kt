@@ -697,7 +697,7 @@ object CloudSyncClient {
                         val rowMovies = parseCloudMovieArray(rowObj.optJSONArray("movies"))
                         if (rIdx == 0) {
                             rowMovies.forEach { if (!out.containsKey(it.id)) out[it.id] = it }
-                        } else if (rowId.startsWith("src_") || rowId in setOf("archive", "an-do", "phap")) {
+                        } else if (rowId.startsWith("src_") || rowId in setOf("short", "hhpanda", "nguonc", "archive", "an-do", "phap")) {
                             val title = rowObj.optString("customTitle").ifBlank { rowId }
                             if (rowMovies.isNotEmpty()) {
                                 extraRows.add(CloudCatalogRow(id = rowId, title = title, movies = rowMovies))
@@ -728,6 +728,20 @@ object CloudSyncClient {
             client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("Browse HTTP ${resp.code}")
+                val root = JSONObject(raw)
+                parseCloudMovieArray(root.optJSONArray("items"))
+            }
+        }
+    }
+
+    suspend fun browseCloudCategory(category: String): Result<List<MovieItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val c = category.trim()
+            if (c.isEmpty()) return@runCatching emptyList()
+            val req = Request.Builder().url("$baseUrl/api/catalog/browse?category=${enc(c)}").get().build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("Browse category HTTP ${resp.code}")
                 val root = JSONObject(raw)
                 parseCloudMovieArray(root.optJSONArray("items"))
             }
@@ -1826,7 +1840,8 @@ object CloudSyncClient {
         modelId: String,
         preferTurboFlash: Boolean,
         previousLines: List<String> = emptyList(),
-        retrySensitive: Boolean = false
+        retrySensitive: Boolean = false,
+        segmentTimelineJson: JSONArray? = null
     ): List<SubtitleCue>? {
         if (!canUseServerAi() || audioBase64.isBlank()) return null
         return runCatching {
@@ -1840,6 +1855,9 @@ object CloudSyncClient {
                 .put("model", modelId.ifBlank { defaultModel })
                 .put("preferTurboFlash", preferTurboFlash || subCostMode != "full")
                 .put("retrySensitive", retrySensitive)
+            if (segmentTimelineJson != null && segmentTimelineJson.length() > 0) {
+                payload.put("segmentTimeline", segmentTimelineJson)
+            }
             if (localGroqApiKey.trim().length >= 15) {
                 payload.put("groqApiKey", localGroqApiKey.trim())
             }
